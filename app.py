@@ -1,0 +1,961 @@
+"""Tachyon Ollama Bridge 0.4 • Windows"""
+
+import sys, time, os, queue, html, difflib, threading, traceback
+from pathlib import Path
+from ui import *
+import core as b
+from storage import (
+    DATA,
+    SET,
+    DB,
+    PROFILES,
+    load,
+    startup,
+    save_config,
+    save_rows,
+    read_rows,
+    clock,
+    num,
+)
+from metrics import worker, sample, owner
+from collections import deque
+
+
+class Panel(QMainWindow):
+    def __init__(self, launch=True):
+        super().__init__()
+        self.setWindowTitle("Tachyon Ollama Bridge  •  0.4")
+        self.setWindowIcon(icon())
+        self.resize(1190, 785)
+        self.setMinimumSize(920, 595)
+        self.cfg = load()
+        self.rows = read_rows()
+        self.session = []
+        self.pending = set()
+        self.latest = next((x for x in reversed(self.rows) if x.get("answer")), None)
+        self.logs = deque(maxlen=500)
+        self.q = queue.Queue()
+        self.s = self.tunnel = None
+        self.exiting = False
+        self.running = False
+        self.tries = 0
+        self.reconnect = 0
+        self.linked = False
+        self.checked = False
+        self.data = {}
+        self.test = False
+        self.started = time.monotonic()
+        self.generation = 0
+        self.lastrow = None
+        self.ctx = 0
+        self.selected = None
+        self.tray = None
+        self.keys = Keys(self)
+        QApplication.instance().installEventFilter(self.keys)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        rail = QFrame()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(202)
+        layout.addWidget(rail)
+        nav = QVBoxLayout(rail)
+        nav.setContentsMargins(15, 25, 15, 20)
+        nav.setSpacing(7)
+        mark = label()
+        mark.setPixmap(icon().pixmap(35, 35))
+        nav.addLayout(row(mark, label("Tachyon", "value"), None))
+        nav.addWidget(label("Ollama Bridge    /    0.4", "sub"))
+        nav.addSpacing(23)
+        self.pages = QStackedWidget()
+        self.links = []
+        self.names = [
+            "Обзор",
+            "Диагностика",
+            "Статистика",
+            "Журнал",
+            "История",
+            "Инструкция ИИ",
+            "Настройки",
+        ]
+        for i, n in enumerate(self.names):
+            k = btn(f" {i + 1:02}    {n}", lambda j=i: self.go(j))
+            k.setObjectName("nav")
+            k.setCheckable(True)
+            nav.addWidget(k)
+            self.links.append(k)
+        nav.addStretch()
+        self.link = label("SSH · —", "sub")
+        self.link.setWordWrap(True)
+        self.up = label("Bridge · —", "sub")
+        self.age = label("", "sub")
+        for widget in (self.up, self.link, self.age):
+            nav.addWidget(widget)
+        nav.addSpacing(10)
+        nav.addLayout(row(btn("В трей", self.hide_tray), btn("Выход", self.quit)))
+        body = QVBoxLayout()
+        body.setContentsMargins(22, 20, 22, 17)
+        body.setSpacing(14)
+        layout.addLayout(body, 1)
+        self.title = label("", "title")
+        self.toggle = btn("Запустить", self.switch)
+        self.probe = btn("Проверить модель", self.check, True)
+        body.addLayout(row(self.title, None, self.toggle, self.probe))
+        self.info = label("", "sub")
+        self.info.setWordWrap(True)
+        body.addWidget(self.info)
+        body.addWidget(self.pages, 1)
+        self.footer = label("Готово", "sub")
+        self.footer.setWordWrap(True)
+        body.addWidget(self.footer)
+        for build in [
+            self.overview,
+            self.report,
+            self.stats,
+            self.journal,
+            self.history,
+            self.instructions,
+            self.preferences,
+        ]:
+            page = QWidget()
+            v = QVBoxLayout(page)
+            v.setContentsMargins(0, 0, 5, 0)
+            v.setSpacing(13)
+            build(v)
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setWidget(page)
+            self.pages.addWidget(area)
+        self.go(0)
+        self.refresh()
+        self.show_report(self.latest)
+        self.follow = True
+        old = DATA / "history.txt"
+        if old.exists():
+            for line in old.read_text(encoding="utf-8", errors="replace").splitlines()[
+                -300:
+            ]:
+                self.logs.append(("Архив", line))
+            self.draw_log()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        if launch:
+            self.install_tray()
+            self.timer.start(200)
+            self.running = True
+            self.start()
+            worker(self.watch)
+            if "--startup" in sys.argv and self.tray and self.s and self.cfg["ssh"]:
+                QTimer.singleShot(500, self.hide_tray)
+
+    def overview(self, v):
+        self.gauges = [
+            Metric(t, i in (0, 2))
+            for i, t in enumerate(
+                ("Контекст модели", "Видеопамять", "Загрузка GPU", "Процессор")
+            )
+        ]
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        for i, w in enumerate(self.gauges):
+            grid.addWidget(w, 0, i)
+            grid.setColumnStretch(i, 1)
+        v.addLayout(grid)
+        f, a = card()
+        self.graph = Plot()
+        self.graph.setMinimumHeight(115)
+        self.speed = label("", "sub")
+        a.addLayout(row(label("Время ответа", "section"), None, self.speed))
+        a.addWidget(self.graph, 1)
+        a.addLayout(
+            row(
+                label("Последние 24 запроса этой сессии", "sub"),
+                None,
+                label("Новые справа  →", "sub"),
+            )
+        )
+        self.graph.setMinimumWidth(290)
+        box, d = card()
+        box.setMinimumWidth(255)
+        d.addWidget(label("Сеанс", "section"))
+        self.numbers = []
+        for name in (
+            "Запросы",
+            "Ошибки",
+            "Токены",
+            "Переподключения",
+            "Последний запрос",
+        ):
+            val = label("—", "", AQUA)
+            d.addLayout(row(label(name, "sub"), None, val))
+            self.numbers.append(val)
+        line = row(f, box)
+        line.setStretch(0, 3)
+        line.setStretch(1, 2)
+        v.addLayout(line, 2)
+        v.addLayout(
+            row(
+                label("Последние запросы", "section"),
+                None,
+                btn("Открыть журнал", lambda: self.go(3)),
+            )
+        )
+        self.recent = table(["Время", "HTTP", "Секунды", "Токены", "Этап"])
+        self.recent.setMinimumHeight(151)
+        v.addWidget(self.recent, 2)
+
+    def report(self, v):
+        self.caption = label("", "sub")
+        self.caption.setWordWrap(True)
+        v.addWidget(self.caption)
+        self.answer = QPlainTextEdit()
+        self.answer.setReadOnly(True)
+        self.answer.setMinimumHeight(230)
+        self.answer.setStyleSheet("font-size:15px;padding:13px")
+        v.addWidget(self.answer, 1)
+        v.addLayout(
+            row(
+                btn("Последний ответ", lambda: self.show_report(self.latest)),
+                None,
+                btn("Копировать", self.copy_report),
+                btn("Сохранить TXT", lambda: self.export("txt")),
+                btn("Сохранить MD", lambda: self.export("md"), True),
+            )
+        )
+        note = label(
+            "Здесь появится ответ модели после запуска AI Doctor в Tachyon. Кнопка проверки делает два локальных теста.",
+            "sub",
+        )
+        note.setWordWrap(True)
+        v.addWidget(note)
+
+    def stats(self, v):
+        self.aggregate = label("", "section")
+        self.aggregate.setWordWrap(True)
+        v.addWidget(self.aggregate)
+        f, a = card()
+        a.addWidget(label("Токены за запрос   /   последние 24", "section"))
+        self.vol = Plot(LIME)
+        a.addWidget(self.vol)
+        v.addWidget(f, 1)
+        self.table = table(
+            [
+                "Время",
+                "HTTP",
+                "Вход",
+                "Выход",
+                "Всего",
+                "Байты",
+                "Доп. симв.",
+                "Сек.",
+                "Инструменты",
+            ]
+        )
+        self.table.setMinimumHeight(195)
+        v.addWidget(self.table, 2)
+        v.addWidget(
+            label(
+                "Статистика за запуск. Проверка модели отмечается как тест и исключается из итогов.",
+                "sub",
+            )
+        )
+
+    def journal(self, v):
+        self.filter = QComboBox()
+        self.filter.addItems(["Все", "SSH", "Запросы", "Ошибки", "Система", "Архив"])
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Поиск по журналу")
+        v.addLayout(
+            row(
+                self.filter,
+                self.search,
+                btn(
+                    "Копировать всё",
+                    lambda: QApplication.clipboard().setText(
+                        self.console.toPlainText()
+                    ),
+                ),
+            )
+        )
+        self.console = QTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setAcceptRichText(False)
+        self.console.setStyleSheet(
+            "font:13px 'Consolas','DejaVu Sans Mono';padding:8px"
+        )
+        v.addWidget(self.console, 1)
+        self.filter.currentIndexChanged.connect(self.draw_log)
+        self.search.textChanged.connect(self.draw_log)
+        v.addWidget(
+            label(
+                "Токены указаны в порядке вход / выход / всего. Архив содержит записи версии 0.3.",
+                "sub",
+            )
+        )
+
+    def history(self, v):
+        self.hist = table(["Дата", "HTTP", "Токены", "Отчёт", "Профиль", "Модель"])
+        self.hist.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        v.addWidget(self.hist, 1)
+        self.hist.cellDoubleClicked.connect(lambda *_: self.open_selected())
+        v.addLayout(
+            row(
+                btn("Открыть", self.open_selected, True),
+                btn("Сравнить два", self.compare),
+                None,
+                btn("Очистить историю", self.clear),
+            )
+        )
+        n = label(
+            "Для сравнения выделите два отчёта с Ctrl. «Память» означает, что текст доступен только до выхода. Сохранение на диск настраивается отдельно.",
+            "sub",
+        )
+        n.setWordWrap(True)
+        v.addWidget(n)
+
+    def instructions(self, v):
+        self.profiles = QComboBox()
+        self.profiles.addItems(list(PROFILES))
+        self.profiles.setCurrentText(self.cfg["profile"])
+        self.custom = self.cfg["custom"]
+        self.prev = self.profiles.currentText()
+        self.count = label("", "sub")
+        self.prompt = QPlainTextEdit()
+        self.prompt.setMinimumHeight(225)
+        v.addLayout(row(label("Профиль"), self.profiles, None, self.count))
+        v.addWidget(self.prompt, 1)
+        self.prompt.textChanged.connect(self.length)
+        self.profiles.currentTextChanged.connect(self.profile)
+        self.profile(self.prev, True)
+        v.addLayout(
+            row(
+                btn("Копировать в свой профиль", self.clone_profile),
+                None,
+                btn("Применить профиль", self.apply_profile, True),
+            )
+        )
+        n = label(
+            "Стандартный профиль оставляет штатную инструкцию Tachyon. Дополнение отправляется вместе с каждым запросом. Фактический размер виден в журнале.",
+            "sub",
+        )
+        n.setWordWrap(True)
+        v.addWidget(n)
+
+    def preferences(self, v):
+        self.models = QComboBox()
+        self.models.setEditable(True)
+        self.models.setCurrentText(self.cfg["model"])
+        self.router = QLineEdit(self.cfg["router"])
+        self.opts = {}
+        for title, w in [
+            ("Модель Ollama   ·   укажите то же имя в Tachyon", self.models),
+            ("Адрес OpenWrt   ·   root, порт 22", self.router),
+        ]:
+            v.addWidget(label(title, "sub"))
+            v.addWidget(w)
+        for k, t in [
+            ("ssh", "Автоматический SSH и восстановление связи"),
+            ("tray", "Сворачивать в трей при закрытии окна"),
+            ("auto", "Запускать при входе в Windows"),
+            ("history", "Хранить метрики последних 300 запросов"),
+            ("reports", "Сохранять тексты отчётов на этом компьютере"),
+        ]:
+            w = QCheckBox(t)
+            w.setChecked(startup() if k == "auto" else self.cfg[k])
+            self.opts[k] = w
+            v.addWidget(w)
+        self.limit = QSpinBox()
+        self.limit.setRange(1, 300)
+        self.limit.setValue(self.cfg["limit"])
+        v.addLayout(row(label("Количество сохраняемых отчётов"), self.limit, None))
+        note = label(
+            "Тексты могут содержать адреса, домены и другие данные сети. Хранилище локальное, без шифрования. При отключении хранения после подтверждения сохранённые тексты удаляются.",
+            "sub",
+        )
+        note.setWordWrap(True)
+        v.addWidget(note)
+        v.addLayout(
+            row(
+                label(
+                    "Изменения профиля применяются на вкладке «Инструкция ИИ».", "sub"
+                ),
+                None,
+                btn("Сохранить настройки", self.apply, True),
+            )
+        )
+        v.addStretch()
+
+    def go(self, i):
+        self.pages.setCurrentIndex(i)
+        self.title.setText(self.names[i])
+        for j, k in enumerate(self.links):
+            k.setChecked(i == j)
+
+    def profile(self, name, first=False):
+        if self.prev == "Пользовательский" and not first:
+            self.custom = self.prompt.toPlainText()
+        self.prev = name
+        self.prompt.setReadOnly(name != "Пользовательский")
+        self.prompt.setPlainText(
+            self.custom if name == "Пользовательский" else PROFILES[name]
+        )
+        self.prompt.setPlaceholderText("Без дополнительной инструкции")
+        self.length()
+
+    def length(self):
+        self.count.setText(f"{len(self.prompt.toPlainText())} / 4000 символов")
+
+    def clone_profile(self):
+        val = self.prompt.toPlainText()
+        if self.prev == "Пользовательский":
+            return
+        if (
+            self.custom
+            and QMessageBox.question(
+                self, "Профиль", "Заменить пользовательский текст выбранным профилем?"
+            )
+            != QMessageBox.Yes
+        ):
+            return
+        self.custom = val
+        self.profiles.setCurrentText("Пользовательский")
+
+    def apply_profile(self):
+        c = self.cfg.copy()
+        name = self.profiles.currentText()
+        if name == "Пользовательский":
+            self.custom = self.prompt.toPlainText()
+        c.update(
+            custom=self.custom,
+            prompt=self.prompt.toPlainText(),
+            profile=name,
+            assist=name != "Стандартный",
+        )
+        if c["assist"] and not c["prompt"].strip():
+            return self.warn("Заполните инструкцию или выберите стандартный профиль.")
+        try:
+            save_config(c)
+        except Exception as e:
+            return self.warn(str(e))
+        self.cfg = c
+        if self.s:
+            self.s.cfg = c.copy()
+        self.log("Профиль применён · " + name)
+        self.update_metrics()
+
+    def apply(self):
+        c = self.cfg.copy()
+        c.update(
+            router=self.router.text().strip(),
+            model=self.models.currentText().strip(),
+            limit=self.limit.value(),
+        )
+        for k, w in self.opts.items():
+            if k != "auto":
+                c[k] = w.isChecked()
+        if c["ssh"] and not b.KEY.exists():
+            return self.warn("Отсутствует ключ Bridge. См. инструкцию 02-key.cmd.")
+        if self.pending or self.test:
+            return self.warn("Дождитесь окончания запросов.")
+        if (
+            (
+                self.cfg["reports"]
+                and (not c["reports"] or c["limit"] < self.cfg["limit"])
+            )
+            or (self.cfg["history"] and not c["history"])
+        ) and QMessageBox.question(
+            self,
+            "История",
+            "Применить новые ограничения и удалить лишние сохранённые записи?",
+        ) != QMessageBox.Yes:
+            return
+        try:
+            b.validate(c)
+            save_config(c)
+            startup(self.opts["auto"].isChecked())
+            save_rows(self.rows, c)
+        except Exception as e:
+            return self.warn(str(e))
+        restart = any(c[k] != self.cfg[k] for k in ("router", "ssh", "model"))
+        self.cfg = c
+        if restart and self.running:
+            self.stop()
+            self.switch()
+        elif self.s:
+            self.s.cfg = c.copy()
+        self.log("Настройки сохранены")
+        self.refresh()
+        self.update_metrics()
+
+    def warn(self, s):
+        QMessageBox.warning(self, "Tachyon Bridge", s)
+
+    def show_report(self, r):
+        self.selected = r
+        self.follow = r is self.latest
+        self.answer.setPlainText(r["answer"] if r else "")
+        self.caption.setText(
+            f"{clock(r['time'])}   /   {r['model']}   /   {r['profile']}   /   {num(r['total'])} токенов"
+            if r
+            else "Нет завершённых отчётов"
+        )
+
+    def copy_report(self):
+        if self.answer.toPlainText():
+            QApplication.clipboard().setText(self.answer.toPlainText())
+            self.footer.setText("Скопировано")
+
+    def export(self, ext):
+        text = self.answer.toPlainText()
+        if not text:
+            return self.warn("Пока нет текста для сохранения.")
+        name, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить отчёт",
+            time.strftime("tachyon-%Y%m%d-%H%M%S.") + ext,
+            f"{ext.upper()} (*.{ext})",
+        )
+        if name:
+            try:
+                Path(name).write_text(text, encoding="utf-8")
+            except OSError as e:
+                self.warn(str(e))
+
+    def selections(self):
+        return [
+            self.rows[-1 - i.row()] for i in self.hist.selectionModel().selectedRows()
+        ]
+
+    def open_selected(self):
+        r = self.selections()
+        if len(r) != 1 or not r[0].get("answer"):
+            return self.warn("Выберите одну запись с текстом отчёта.")
+        self.show_report(r[0])
+        self.go(1)
+
+    def compare(self):
+        sel = sorted(self.selections(), key=lambda x: x["time"])
+        if len(sel) != 2 or not all(x.get("answer") for x in sel):
+            return self.warn("Выделите два отчёта с текстом.")
+        a, b2 = sel
+        diff = difflib.unified_diff(
+            a["answer"].splitlines(),
+            b2["answer"].splitlines(),
+            clock(a["time"]),
+            clock(b2["time"]),
+            lineterm="",
+        )
+        self.answer.setPlainText("\n".join(diff) or "Тексты совпадают")
+        self.follow = False
+        self.caption.setText("Сравнение   /   − предыдущий текст     + новый текст")
+        self.go(1)
+
+    def clear(self):
+        if (
+            QMessageBox.question(
+                self,
+                "Очистка",
+                "Удалить отчёты, статистику и старый журнал 0.3 с диска и из окна?",
+            )
+            != QMessageBox.Yes
+        ):
+            return
+        try:
+            DB.unlink(missing_ok=True)
+            (DATA / "history.txt").unlink(missing_ok=True)
+        except OSError as e:
+            return self.warn(str(e))
+        self.logs.clear()
+        self.rows.clear()
+        self.session.clear()
+        self.latest = None
+        self.lastrow = None
+        self.show_report(None)
+        self.console.clear()
+        self.refresh()
+        self.update_metrics()
+
+    def log(self, msg, kind="Система"):
+        self.logs.append((kind, time.strftime("%H:%M:%S   ") + msg))
+        self.footer.setText(msg)
+        self.draw_log()
+
+    def draw_log(self, *_):
+        f = self.filter.currentText()
+        q = self.search.text().lower()
+        colors = {"SSH": AQUA, "Ошибки": RED, "Запросы": LIME, "Архив": MUTED}
+        lines = [
+            f'<div style="color:{colors.get(k, "#c0d0dc")}">{html.escape(s)}</div>'
+            for k, s in self.logs
+            if (f == "Все" or k == f) and q in s.lower()
+        ]
+        self.console.setHtml("".join(lines))
+        self.console.verticalScrollBar().setValue(
+            self.console.verticalScrollBar().maximum()
+        )
+
+    def refresh(self):
+        rec = self.session
+        good = [x for x in rec if x["code"] == 200]
+        sums = sum(x["total"] or 0 for x in rec)
+        avg = sum(x["elapsed"] for x in rec) / max(1, len(rec))
+        self.speed.setText(f"Среднее {avg:.2f} с" if rec else "Нет запросов")
+        self.graph.values([x["elapsed"] for x in rec])
+        self.vol.values([x["total"] or 0 for x in rec])
+        self.aggregate.setText(
+            f"{len(rec)} запросов    /    {len(good)} успешных    /    {num(sums)} токенов    /    {avg:.2f} с в среднем"
+        )
+        for l, value in zip(
+            self.numbers,
+            [
+                len(rec),
+                len(rec) - len(good),
+                num(sums),
+                self.reconnect,
+                clock(rec[-1]["time"])[-8:] if rec else "—",
+            ],
+        ):
+            l.setText(str(value))
+        fill(
+            self.recent,
+            [
+                (
+                    clock(x["time"])[-8:],
+                    x["code"],
+                    f"{x['elapsed']:.2f}",
+                    num(x["total"]),
+                    ", ".join(x["calls"])
+                    or ("Ответ" if x["code"] == 200 else "Ошибка"),
+                )
+                for x in reversed(rec[-6:])
+            ],
+        )
+        fill(
+            self.table,
+            [
+                (
+                    clock(x["time"])[-8:],
+                    x["code"],
+                    num(x["inp"]),
+                    num(x["out"]),
+                    num(x["total"]),
+                    num(x["size"]),
+                    num(x["extra"]),
+                    f"{x['elapsed']:.2f}",
+                    ", ".join(x["calls"]) or "—",
+                )
+                for x in reversed(rec[-300:])
+            ],
+        )
+        limit = self.cfg["limit"] if self.cfg["reports"] else 0
+        items = []
+        for x in reversed(self.rows):
+            desc = "—"
+            if x.get("answer"):
+                desc = "На диске" if limit > 0 else "Память"
+                limit -= 1
+            items.append(
+                (
+                    clock(x["time"]),
+                    x["code"],
+                    num(x["total"]),
+                    desc,
+                    x["profile"],
+                    x["model"],
+                )
+            )
+        fill(self.hist, items)
+
+    def update_metrics(self):
+        d = self.data
+        m = self.cfg["model"]
+        names = d.get("models")
+        if (
+            names is not None
+            and names != [self.models.itemText(i) for i in range(self.models.count())]
+            and not self.models.view().isVisible()
+        ):
+            old = self.models.currentText()
+            self.models.clear()
+            self.models.addItems(names)
+            self.models.setCurrentText(old)
+        item = next(
+            (x for x in d.get("active", []) if m in (x.get("name"), x.get("model"))),
+            None,
+        )
+        state = (
+            "Ollama недоступна"
+            if names is None
+            else ("Не установлена" if m not in names else "Ожидает запроса")
+        )
+        if item:
+            size = item.get("size") or 0
+            gpu = item.get("size_vram") or 0
+            state = f"{gpu // 1048576} МиБ · " + (
+                "100% GPU" if size and gpu >= size else "Проверьте ollama ps"
+            )
+        self.ctx = (item or {}).get("context_length") or 0
+        self.info.setText(
+            f"{m}   /   {state}   /   {self.cfg['profile']}   /   Thinking выкл."
+        )
+        ctx, mem, gpu, cpu = self.gauges
+        total = (
+            (self.lastrow or {}).get("total")
+            if (self.lastrow or {}).get("model") == m
+            else None
+        )
+        pct = 100 * total / self.ctx if total and self.ctx else 0
+        ctx.put(
+            f"{pct:.1f} %" if pct else (num(self.ctx) if self.ctx else "—"),
+            f"{num(total)} / {num(self.ctx)}"
+            if pct
+            else ("токенов доступно" if self.ctx else "Модель не загружена"),
+            pct,
+        )
+        if d.get("size"):
+            mem.put(
+                f"{d['used'] / 1024:.1f} ГиБ",
+                f"из {d['size'] / 1024:.1f} ГиБ",
+                100 * d["used"] / d["size"],
+            )
+        else:
+            mem.put("—", "Нет данных NVIDIA")
+        gpu.put(
+            f"{d['gpu']:.0f} %" if "gpu" in d else "—",
+            "  ·  ".join(
+                [
+                    f"{d[k]:.0f} {unit}"
+                    for k, unit in [("temp", "°C"), ("power", "Вт")]
+                    if k in d
+                ]
+            )
+            or "Нет данных",
+            d.get("gpu", 0),
+        )
+        cpu.put(
+            f"{d['cpu']:.0f} %" if "cpu" in d else "—",
+            f"ОЗУ  {d['ram']:.0f} %" if "ram" in d else "—",
+            d.get("cpu", 0),
+        )
+
+    def watch(self):
+        while not self.exiting:
+            self.q.put(("stats", sample()))
+            time.sleep(4)
+
+    def switch(self):
+        if self.running:
+            self.stop()
+        else:
+            self.running = True
+            self.tries = 0
+            self.start()
+
+    def start(self):
+        if self.s or not self.running:
+            return
+        self.toggle.setText("Остановить")
+        try:
+            s = b.Server(self.cfg, lambda msg, *a: self.q.put(("log", msg)))
+        except OSError as e:
+            self.up.setText("11435 · повтор")
+            self.tries += 1
+            delay = min(30, 2 ** min(5, self.tries))
+            self.log(f"Порт 11435 · {owner()} · {e} · повтор через {delay} с", "Ошибки")
+            tag = self.generation
+            QTimer.singleShot(
+                delay * 1000, lambda: self.start() if self.generation == tag else None
+            )
+            return
+        if startup():
+            try:
+                startup(True)
+            except OSError as e:
+                self.log("Автозапуск не обновлён · " + str(e), "Ошибки")
+        self.s = s
+        self.tries = 0
+        s.event = lambda k, d: self.q.put((k, d))
+        s.start()
+        self.up.setText("●  127.0.0.1:11435")
+        self.up.setStyleSheet("color:" + LIME)
+        self.log("Bridge 0.4 запущен · " + s.cfg["model"])
+        if s.cfg["ssh"]:
+            self.tunnel = b.Tunnel(s, lambda state: self.q.put(("ssh", s, state)))
+            worker(self.tunnel.run)
+        else:
+            self.link.setText("SSH · ручной режим")
+
+    def stop(self):
+        self.running = False
+        self.generation += 1
+        if self.tunnel:
+            self.tunnel.close()
+            self.tunnel = None
+        if self.s:
+            self.s.shutdown()
+            self.s.server_close()
+            self.s = None
+        self.up.setText("Bridge остановлен")
+        self.up.setStyleSheet("color:" + MUTED)
+        self.link.setText("SSH · —")
+        self.linked = False
+        self.checked = False
+        self.toggle.setText("Запустить")
+        self.log("Bridge остановлен")
+
+    def check(self):
+        if self.test or not self.s:
+            return
+        self.test = True
+        self.probe.setEnabled(False)
+        self.log("Проверка модели…")
+
+        def run():
+            try:
+                result = b.check(self.cfg["model"])
+            except Exception as e:
+                result = "Ошибка проверки · " + type(e).__name__
+            self.q.put(("test", result))
+
+        worker(run)
+
+    def tick(self):
+        for _ in range(100):
+            try:
+                k, *args = self.q.get_nowait()
+            except queue.Empty:
+                break
+            x = args[0]
+            if k == "stats":
+                self.data = x
+                self.update_metrics()
+            elif k == "test":
+                self.test = False
+                self.log(x, "Система" if x.startswith("PASS") else "Ошибки")
+            elif k == "begin":
+                self.pending.add(x)
+            elif k == "result":
+                start, r, answer = x
+                self.pending.discard(start)
+                if r["probe"]:
+                    continue
+                if answer:
+                    r["answer"] = answer
+                    self.latest = r
+                    if self.follow:
+                        self.show_report(r)
+                self.session.append({key: v for key, v in r.items() if key != "answer"})
+                self.rows.append(r)
+                self.rows = self.rows[-300:]
+                if r["total"]:
+                    self.lastrow = r
+                try:
+                    save_rows(self.rows, self.cfg)
+                except OSError:
+                    self.log("Ошибка записи истории", "Ошибки")
+                self.refresh()
+                self.update_metrics()
+            elif k == "log":
+                self.log(x, "Запросы" if "HTTP 200" in x else "Ошибки")
+            elif k == "ssh" and self.s is x:
+                state = args[1]
+                ok = state == "Проверен"
+                if ok and self.checked and not self.linked:
+                    self.reconnect += 1
+                    self.refresh()
+                self.checked |= ok
+                self.linked = ok
+                self.link.setText("SSH · " + state)
+                self.link.setStyleSheet("color:" + (AQUA if ok else MUTED))
+                self.log("SSH · " + state, "SSH")
+        elapsed = int(time.monotonic() - self.started)
+        self.age.setText(
+            f"Сеанс   {elapsed // 3600:02}:{elapsed // 60 % 60:02}:{elapsed % 60:02}"
+        )
+        self.probe.setEnabled(bool(self.s) and not self.test and not self.pending)
+        if self.pending:
+            self.footer.setText(
+                f"Идёт запрос   ·   {time.monotonic() - min(self.pending):.1f} с   ·   активных {len(self.pending)}"
+            )
+        if (DATA / "show04").exists():
+            (DATA / "show04").unlink(missing_ok=True)
+            self.restore()
+
+    def install_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        t = QSystemTrayIcon(self.windowIcon(), self)
+        t.setToolTip("Tachyon Ollama Bridge 0.4")
+        menu = QMenu(self)
+        menu.addAction("Открыть", self.restore)
+        menu.addAction("Выход", self.quit)
+        t.setContextMenu(menu)
+        t.activated.connect(
+            lambda reason: (
+                self.restore()
+                if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick)
+                else None
+            )
+        )
+        t.show()
+        self.tray = t
+
+    def hide_tray(self):
+        if self.tray:
+            self.hide()
+        else:
+            self.showMinimized()
+
+    def restore(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, e):
+        if self.cfg["tray"] and self.tray and not self.exiting:
+            e.ignore()
+            self.hide()
+        else:
+            self.quit()
+            e.accept()
+
+    def quit(self):
+        if self.exiting:
+            return
+        self.exiting = True
+        self.timer.stop()
+        self.stop()
+        if self.tray:
+            self.tray.hide()
+        QApplication.quit()
+
+
+def main():
+    DATA.mkdir(parents=True, exist_ok=True)
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    app.setApplicationName("Tachyon Ollama Bridge")
+    app.setWindowIcon(icon())
+    lock = QLockFile(str(DATA / "bridge04.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        (DATA / "show04").touch()
+        return
+    try:
+        window = Panel()
+        window.show()
+        app.aboutToQuit.connect(window.quit)
+
+        app.exec()
+    except Exception as e:
+        QMessageBox.critical(None, "Bridge 0.4", str(e))
+        raise
+    finally:
+        lock.unlock()
+
+
+if __name__ == "__main__":
+    main()

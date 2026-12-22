@@ -1,0 +1,138 @@
+import os
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+import tempfile, threading, unittest, json, time
+from pathlib import Path
+from unittest.mock import patch
+import app, storage, core as b
+from test_bridge import Mock
+from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt, QEvent
+from PySide6.QtGui import QKeyEvent
+
+
+class QtTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.a = QApplication.instance() or QApplication([])
+        cls.a.setStyle("Fusion")
+        cls.a.setStyleSheet(app.STYLE)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for obj in (app, storage):
+            q = patch.multiple(
+                obj,
+                DATA=self.root,
+                DB=self.root / "requests04.json",
+                SET=self.root / "settings.json",
+            )
+            q.start()
+            self.addCleanup(q.stop)
+        q = patch.object(app, "startup", return_value=False)
+        q.start()
+        self.addCleanup(q.stop)
+        self.old = dict(b.DEFAULT, assist=True, prompt="Мои настройки v0.3.1")
+        storage.atomic(storage.SET, self.old)
+        self.w = app.Panel(False)
+        self.w.resize(1055, 740)
+        self.w.show()
+        self.a.processEvents()
+
+    def tearDown(self):
+        self.w.stop()
+        self.a.removeEventFilter(self.w.keys)
+        self.w.hide()
+        self.w.deleteLater()
+        self.a.processEvents()
+
+    def test_ui(self):
+        w = self.w
+        for i in range(7):
+            w.links[i].click()
+            self.a.processEvents()
+            self.assertEqual(w.pages.currentIndex(), i)
+            self.assertFalse(w.grab().isNull())
+            self.assertEqual(w.pages.currentWidget().horizontalScrollBar().maximum(), 0)
+
+    def test_migration(self):
+        w = self.w
+        self.assertEqual(w.prompt.toPlainText(), self.old["prompt"])
+        w.profiles.setCurrentText("Краткий анализ")
+        w.apply_profile()
+        self.assertEqual(storage.load()["custom"], self.old["prompt"])
+        w.profiles.setCurrentText("Пользовательский")
+        self.assertEqual(w.prompt.toPlainText(), self.old["prompt"])
+        self.assertTrue((self.root / "settings-before-04.json").exists())
+
+    def test_keys(self):
+        w = self.w
+        w.go(5)
+        self.a.processEvents()
+        w.prompt.setPlainText("Пример")
+        w.prompt.setFocus()
+
+        def key(vk):
+            ev = QKeyEvent(
+                QEvent.KeyPress, Qt.Key_unknown, Qt.ControlModifier, 0, vk, 0
+            )
+            QApplication.sendEvent(w.prompt, ev)
+
+        key(65)
+        key(67)
+        self.assertEqual(self.a.clipboard().text(), "Пример")
+        key(88)
+        self.assertEqual(w.prompt.toPlainText(), "")
+        key(86)
+        self.assertEqual(w.prompt.toPlainText(), "Пример")
+
+    def test_history(self):
+        c = dict(self.old, reports=True, limit=1)
+        rows = [dict(answer="one"), dict(answer="two")]
+        storage.save_rows(rows, c)
+        self.assertEqual(storage.read_rows(), [{}, dict(answer="two")])
+        storage.save_rows(rows, self.old)
+        self.assertEqual(storage.read_rows(), [{}, {}])
+
+    def test_analysis(self):
+        doc = dict(
+            choices=[
+                dict(
+                    message=dict(content=json.dumps(dict(analysis="Состояние"))),
+                    finish_reason="stop",
+                )
+            ]
+        )
+        self.assertEqual(b.decode(200, json.dumps(doc))[1], "Состояние")
+        doc["choices"][0]["finish_reason"] = "length"
+        self.assertFalse(b.decode(200, json.dumps(doc))[1])
+
+    def test_live(self):
+        w = self.w
+        with (
+            b.ThreadingHTTPServer((b.HOST, 0), Mock) as mock,
+            patch.multiple(b, PORT=0, UP=mock.server_port),
+        ):
+            threading.Thread(
+                target=mock.serve_forever, args=(0.01,), daemon=True
+            ).start()
+            w.switch()
+            b.PORT = w.s.server_port
+            self.assertIn("PASS", b.check(w.cfg["model"]))
+            w.tick()
+            self.assertEqual(w.rows, [])
+            d = dict(
+                model=w.cfg["model"], messages=[dict(role="system", content="SECRET")]
+            )
+            self.assertEqual(b.query(b.CHAT, d, port=b.PORT)[0], 200)
+            time.sleep(0.02)
+            w.tick()
+            self.assertEqual(w.answer.toPlainText(), "OK")
+            self.assertEqual(w.rows[0]["total"], 52)
+            self.assertNotIn("answer", storage.read_rows()[0])
+            self.assertNotIn("SECRET", storage.DB.read_text())
+            self.assertIn(self.old["prompt"], mock.payload["messages"][0]["content"])
+            w.stop()
+            mock.shutdown()
