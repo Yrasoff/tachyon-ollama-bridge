@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.6.0 • Windows"""
+"""Tachyon Ollama Bridge 0.6.1 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -354,7 +354,17 @@ class Panel(QMainWindow, UpdatePanel):
         panel.setObjectName("card")
         right = QVBoxLayout(panel)
         right.setSpacing(7)
-        right.addWidget(label("Генерация", "section"))
+        tabs = QTabWidget()
+        tabs.setStyleSheet(
+            "QTabWidget::pane{border:0} QTabBar::tab{background:#202a32;color:#afbfcb;padding:7px} QTabBar::tab:selected{background:#2c3b28;color:#c0f56f}"
+        )
+        right.addWidget(tabs)
+        gen, control = QWidget(), QWidget()
+        tabs.addTab(gen, "Генерация")
+        tabs.addTab(control, "Заключение")
+        general, checks = QVBoxLayout(gen), QVBoxLayout(control)
+        for group in (general, checks):
+            group.setContentsMargins(0, 5, 0, 0)
         self.temp = QDoubleSpinBox()
         self.temp.setRange(-0.1, 2)
         self.temp.setSingleStep(0.1)
@@ -364,13 +374,19 @@ class Panel(QMainWindow, UpdatePanel):
         self.maximum.setRange(0, 131072)
         self.maximum.setSpecialValueText("Авто")
         self.maximum.setValue(self.cfg["output_limit"])
-        right.addLayout(row(label("Температура"), None, self.temp))
-        right.addLayout(row(label("Лимит токенов"), None, self.maximum))
-        right.addWidget(label("Авто сохраняет параметры запроса.", "sub"))
+        general.addLayout(row(label("Температура"), None, self.temp))
+        general.addLayout(row(label("Лимит токенов"), None, self.maximum))
+        general.addWidget(label("Авто сохраняет параметры запроса.", "sub"))
         self.checkparts = QCheckBox("Проверять разделы")
-        self.repair = QCheckBox("Дополнить за один повтор")
+        self.repair = QCheckBox("Дополнять разделы")
         self.checkparts.setChecked(self.cfg["check_sections"])
         self.repair.setChecked(self.cfg["repair"])
+        self.mode = QComboBox()
+        self.mode.addItems(list(reports.MODES.values()))
+        self.mode.setCurrentText(
+            reports.MODES.get(self.cfg.get("conclusion"), "Гибридный")
+        )
+        self.review_options = {}
         self.budget = QSpinBox()
         self.budget.setRange(10, 165)
         self.budget.setSuffix(" с")
@@ -381,7 +397,16 @@ class Panel(QMainWindow, UpdatePanel):
         for box in (self.checkparts, self.repair):
             right.addWidget(box)
             box.toggled.connect(self.length)
-        right.addLayout(row(label("Бюджет времени"), None, self.budget))
+        general.addLayout(row(label("Бюджет времени"), None, self.budget))
+        checks.addWidget(self.mode)
+        self.mode.setToolTip(
+            "Для раздела «Итоговое заключение». Гибридный режим сохраняет согласованный итог ИИ, иначе его составляет Bridge."
+        )
+        for k, title in reports.OPTIONS.items():
+            box = QCheckBox(title)
+            box.setChecked(self.cfg.get(k, True))
+            self.review_options[k] = box
+            checks.addWidget(box)
         self.sections_label = label("", "sub")
         right.addWidget(self.sections_label)
         self.outline = QListWidget()
@@ -474,6 +499,8 @@ class Panel(QMainWindow, UpdatePanel):
     def length(self):
         self.repair.setEnabled(self.checkparts.isChecked())
         self.budget.setEnabled(self.checkparts.isChecked() and self.repair.isChecked())
+        for control in (self.mode, *self.review_options.values()):
+            control.setEnabled(self.budget.isEnabled())
         items = reports.template(self.prompt.toPlainText())
         self.sections_label.setText(f"Разделы шаблона · {len(items)}")
         self.outline.clear()
@@ -509,9 +536,13 @@ class Panel(QMainWindow, UpdatePanel):
                     desc = "нет"
                 elif n in last.get("before", []):
                     desc = "добавлен"
+                if n in last.get("origins", {}):
+                    desc = last["origins"][n]
                 item.setText(desc + "   " + n + ". " + title)
                 item.setForeground(
-                    QColor(AQUA if desc in ("есть", "добавлен") else RED)
+                    QColor(
+                        AQUA if desc in ("есть", "добавлен", "ИИ", "Bridge") else RED
+                    )
                 )
                 item.setToolTip(desc + " · " + title)
         if not items:
@@ -541,6 +572,8 @@ class Panel(QMainWindow, UpdatePanel):
         c.update(
             check_sections=self.checkparts.isChecked(),
             repair=self.repair.isChecked(),
+            conclusion=list(reports.MODES)[self.mode.currentIndex()],
+            **{k: box.isChecked() for k, box in self.review_options.items()},
             budget=self.budget.value(),
             temperature=self.temp.value() if self.temp.value() >= 0 else -1,
             output_limit=self.maximum.value(),
@@ -638,7 +671,7 @@ class Panel(QMainWindow, UpdatePanel):
             + ((clock(before["observed"]) + " → ") if before else "")
             + clock(r.get("observed", r["time"]))
         )
-        self.answer.show_evidence(reports.evidence(r, before))
+        self.answer.show_evidence(reports.evidence(r, before, self.rows))
 
     def show_report(self, r):
         self.auditbtn.setVisible(bool(r))
@@ -754,7 +787,7 @@ class Panel(QMainWindow, UpdatePanel):
             first, last = sorted(sel, key=lambda x: x["observed"])
             if first["scope"] == last["scope"]:
                 text = (
-                    reports.evidence(last, first)
+                    reports.evidence(last, first, self.rows)
                     + "\n\n## Различия в отчётах\n\n"
                     + "\n".join("    " + l for l in text.splitlines())
                 )

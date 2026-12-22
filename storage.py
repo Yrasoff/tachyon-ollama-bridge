@@ -30,6 +30,8 @@ def load():
     c = b.DEFAULT.copy()
     if SET.exists():
         c.update(json.loads(SET.read_text(encoding="utf-8-sig")))
+    else:
+        c["repair"] = True
     c.setdefault("profile", "Пользовательский" if c["assist"] else "Стандартный")
     c.setdefault("custom", c["prompt"])
     c.setdefault("reports", False)

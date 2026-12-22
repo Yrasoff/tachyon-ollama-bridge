@@ -21,7 +21,14 @@ def response(content, reason="stop", **kw):
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
-        self.cfg = dict(b.DEFAULT, assist=True, prompt=PROMPT, repair=True)
+        self.cfg = dict(
+            b.DEFAULT,
+            assist=True,
+            prompt=PROMPT,
+            repair=True,
+            conclusion="ai",
+            sources=False,
+        )
         self.ask = Mock(return_value=(200, response(section(7))))
         self.stats = {}
 
@@ -289,7 +296,7 @@ class Telemetry(unittest.TestCase):
         text = r.evidence(new, old)
         self.assertIn("Возможен сброс", text)
         self.assertIn("-17", text)
-        self.assertIn("100 с", text)
+        self.assertIn("1 мин 40 с", text)
         self.assertNotIn("-74", text)
 
     def test_privacy(self):
@@ -307,3 +314,142 @@ class Telemetry(unittest.TestCase):
                 dict(history=True, reports=True),
             )
             self.assertEqual(save.call_args.args[1], [dict(answer="test")])
+
+
+class HybridTests(unittest.TestCase):
+    def setUp(self):
+        self.v = {k: True for k in r.CHECKS}
+        self.cfg = dict(b.DEFAULT, assist=True, prompt=PROMPT, repair=True)
+        self.ask = Mock(return_value=(200, response(section(7))))
+        self.base = SIX.replace(
+            "Данные 6", "Изменения конфигурации не требуются. Ошибки исторические."
+        )
+        self.alarm = "## 7. Итоговое заключение\nТребуется вмешательство администратора. Таймауты указывают на системную проблему."
+        self.stats = {}
+
+    def generate(self, answer=None):
+        answer = answer or self.base
+        raw = response(
+            json.dumps(dict(analysis=answer, remediation_plan=[], confidence=0.25))
+        )
+        encoded, text = r.review(
+            self.cfg,
+            raw,
+            answer,
+            self.cfg,
+            self.stats,
+            time.monotonic(),
+            self.ask,
+            self.v,
+        )
+        obj = json.loads(json.loads(encoded)["choices"][0]["message"]["content"])
+        self.assertEqual(obj, dict(analysis=text, remediation_plan=[], confidence=0.25))
+        return text
+
+    def test_missing(self):
+        self.assertIn("Источник · Bridge", self.generate())
+        self.ask.assert_not_called()
+        self.assertEqual(self.stats["origins"], {"7": "Bridge"})
+        self.assertEqual(self.stats["original"], self.base)
+
+    def test_inconsistent(self):
+        original = self.base + "\n" + self.alarm
+        fixed = self.generate(original)
+        self.assertNotIn("Требуется вмешательство", fixed)
+        self.assertEqual(self.stats["original"], original)
+        self.assertIn("guard", self.stats)
+
+    def test_preserve(self):
+        original = (
+            self.base
+            + "\n## 7. Итоговое заключение\nКритических отказов нет. Вмешательство администратора не требуется."
+        )
+        self.assertEqual(self.generate(original), original)
+        self.assertNotIn("original", self.stats)
+
+    def test_off(self):
+        self.cfg["conclusion"] = "off"
+        self.assertEqual(self.generate(), self.base)
+        self.ask.assert_not_called()
+
+    def test_ai_veto(self):
+        self.cfg["conclusion"] = "ai"
+        self.ask.return_value = (200, response(self.alarm))
+        self.assertEqual(self.generate(), self.base)
+        req = self.ask.call_args.args[0]
+        self.assertIn(PROMPT, req["messages"][0]["content"])
+        self.assertEqual(json.loads(req["messages"][1]["content"])["telemetry"], self.v)
+        self.assertIn("отклонён", self.stats["retry"])
+
+    def test_new_cause(self):
+        self.cfg["conclusion"] = "ai"
+        self.ask.return_value = (
+            200,
+            response(section(7) + "\nПричина — блокировка UDP провайдером."),
+        )
+        self.assertEqual(self.generate(), self.base)
+        self.assertIn("гипотеза", self.stats["guard"])
+
+    def test_mixed(self):
+        self.cfg.update(send_facts=False)
+        self.ask.return_value = (200, response(section(2)))
+        fixed = self.generate(self.base.replace(section(2), ""))
+        self.assertFalse(r.missing(T, fixed))
+        self.assertEqual(self.stats["origins"], {"2": "ИИ", "7": "Bridge"})
+        self.assertEqual(
+            json.loads(self.ask.call_args.args[0]["messages"][1]["content"])[
+                "telemetry"
+            ],
+            {},
+        )
+
+    def test_failed(self):
+        self.v["wan_healthy"] = False
+        self.cfg["conclusion"] = "bridge"
+        self.assertIn("WAN", self.generate(self.base + "\n" + section(7)))
+
+    def test_partial(self):
+        self.v = {}
+        self.assertIn("недостаточно", self.generate())
+
+    def test_rss_fd(self):
+        v = dict(
+            core_fd_open=46,
+            core_fd_limit=65535,
+            core_rss_bytes=21848064,
+            dns_probe_ms=12,
+            wan_probe_ms=21,
+            fakeip_v4_used=234,
+            fakeip_v4_cap=32768,
+        )
+        self.assertEqual(
+            len(
+                r.audit(
+                    v,
+                    "FD 50/65535, RSS ~21 МБ, DNS: 12 мс, WAN: 21 ms, FakeIP: 234/32768",
+                    b"{}",
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            len(
+                r.audit(
+                    v,
+                    "FD: 46/65535, RSS 99 МиБ, DNS: 18 мс, WAN: 25 ms, FakeIP: 244/32768",
+                    b"{}",
+                )
+            ),
+            4,
+        )
+
+    def test_last_known(self):
+        old = dict(snapshot=dict(dns_upstream_errors=84), observed=100, scope="s")
+        new = dict(snapshot=self.v, observed=618, scope="s")
+        output = r.evidence(new, old)
+        self.assertIn("8 мин 38 с", output)
+        self.assertIn("Последнее известное значение — 84", output)
+        self.assertNotIn("Прирост ошибок", output)
+        self.assertNotIn("84", r.evidence(new, None, [dict(old, scope="x")]))
+        new["snapshot"]["dns_upstream_errors"] = 86
+        self.assertIn("Прирост ошибок DNS за интервал +2", r.evidence(new, old))

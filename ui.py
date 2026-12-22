@@ -291,7 +291,23 @@ class MarkdownView(QTextEdit):
                     fmt = cell.format()
                     fmt.setBackground(QColor("#283840"))
                     cell.setFormat(fmt)
-                break
+                for i in range(1, table.rows()):
+                    for j in range(1, table.columns()):
+                        cell = table.cellAt(i, j)
+                        value = cell.firstCursorPosition().block().text()
+                        color = None
+                        if value == "OK":
+                            color = "#173932"
+                        elif value in ("Сбой", "Есть"):
+                            color = "#542934"
+                        elif value in ("Возможен сброс", "Изменился"):
+                            color = "#544125"
+                        elif j == 3 and value.startswith(("+", "-")):
+                            color = "#223d53"
+                        if color:
+                            fmt = cell.format()
+                            fmt.setBackground(QColor(color))
+                            cell.setFormat(fmt)
         self.moveCursor(QTextCursor.Start)
 
     def setPlainText(self, text):

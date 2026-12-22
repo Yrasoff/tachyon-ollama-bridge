@@ -165,6 +165,23 @@ class QtTests(unittest.TestCase):
             w.stop()
             mock.shutdown()
 
+    def test_review_options(self):
+        w = self.w
+        self.assertEqual(w.mode.currentText(), "Гибридный")
+        self.assertTrue(w.opts["ssh"].isEnabled())
+        w.opts["ssh"].setChecked(True)
+        w.repair.setChecked(True)
+        w.mode.setCurrentText("Только Bridge")
+        w.review_options["send_facts"].setChecked(False)
+        w.apply_profile()
+        cfg = storage.load()
+        self.assertFalse(cfg["ssh"])
+        self.assertNotIn("auto", cfg)
+        self.assertEqual(cfg["conclusion"], "bridge")
+        self.assertFalse(cfg["send_facts"])
+        storage.SET.unlink()
+        self.assertTrue(storage.load()["repair"])
+
     def test_versions(self):
         w = self.w
         w.profiles.setCurrentText("Системный администратор")
@@ -223,7 +240,7 @@ class QtTests(unittest.TestCase):
     def test_current_release(self):
         w = self.w
         w.go(7)
-        info = dict(version="0.6.0", notes="### **Test**", sha="a" * 64, pre=True)
+        info = dict(version="0.6.1", notes="### **Test**", sha="a" * 64, pre=True)
         w.update_result(("check", info, None))
         self.assertFalse(w.install_btn.isEnabled())
         self.assertIn("последняя", w.install_btn.text())
@@ -233,7 +250,7 @@ class QtTests(unittest.TestCase):
 
     def test_update_retry(self):
         w = self.w
-        info = dict(version="0.6.1", notes="Test", sha="b" * 64, pre=True)
+        info = dict(version="0.6.2", notes="Test", sha="b" * 64, pre=True)
         with patch.object(w, "tray") as tray:
             for _ in range(2):
                 w.update_result(("check", info, None))
@@ -249,10 +266,10 @@ class QtTests(unittest.TestCase):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.6.1", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.6.2", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.6.1", w.available.text())
+        self.assertIn("0.6.2", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])

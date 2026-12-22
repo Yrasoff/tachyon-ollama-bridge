@@ -19,6 +19,7 @@ DEFAULT = dict(
     assist=False,
     check_sections=True,
     repair=False,
+    conclusion="hybrid",
     budget=165,
     temperature=-1,
     output_limit=0,
@@ -260,6 +261,7 @@ class Handler(BaseHTTPRequestHandler):
                     stats,
                     start,
                     lambda req, timeout: query(CHAT, req, timeout),
+                    values,
                 )
                 elapsed = time.monotonic() - start
             if answer and values:
@@ -300,6 +302,7 @@ class Handler(BaseHTTPRequestHandler):
                     if stats.get("required")
                     else ""
                 )
+                + (" | повтор " + stats["attempt"] if stats.get("attempt") else "")
                 + (" | " + reports.verdict(stats) if answer and not probe else "")
                 + (f" | {stats['speed']:.1f} ток/с" if stats.get("speed") else ""),
                 True,
