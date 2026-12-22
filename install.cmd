@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo Tachyon Ollama Bridge 0.5.0 - Windows x64
+echo Tachyon Ollama Bridge - Windows x64
 echo Step 1/3 - Creating a separate Python environment
 if exist ".venv04\Scripts\python.exe" goto packages
 py -3.14 -m venv .venv04

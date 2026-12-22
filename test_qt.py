@@ -192,14 +192,39 @@ class QtTests(unittest.TestCase):
         w.profiles.setCurrentText("Краткий анализ")
         self.assertNotIn("6/7", w.lastcheck.text())
 
+    def test_current_release(self):
+        w = self.w
+        w.go(7)
+        info = dict(version="0.5.1", notes="### **Test**", sha="a" * 64, pre=True)
+        w.update_result(("check", info, None))
+        self.assertFalse(w.install_btn.isEnabled())
+        self.assertIn("последняя", w.install_btn.text())
+        self.assertEqual(w.notes.toPlainText().strip(), "Test")
+        w.copy_hash.click()
+        self.assertEqual(self.a.clipboard().text(), info["sha"])
+
+    def test_update_retry(self):
+        w = self.w
+        info = dict(version="0.5.2", notes="Test", sha="b" * 64, pre=True)
+        with patch.object(w, "tray") as tray:
+            for _ in range(2):
+                w.update_result(("check", info, None))
+            tray.showMessage.assert_called_once()
+        w.update_progress("download", 50, 100)
+        self.assertIn("50%", w.install_btn.text())
+        w.update_result(("install", None, "offline"))
+        self.assertTrue(w.progress.isHidden())
+        self.assertTrue(w.install_btn.isEnabled())
+        self.assertIn("Повторить", w.install_btn.text())
+
     def test_updates(self):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.5.1", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.5.2", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.5.1", w.available.text())
+        self.assertIn("0.5.2", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])

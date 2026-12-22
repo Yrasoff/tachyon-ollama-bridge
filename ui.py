@@ -21,6 +21,7 @@ QPushButton:hover{background:#314048}
 QPushButton:disabled{color:#7b8990;background:#202529}
 QPushButton#primary{background:#c0f56f;color:#17220b;border:1px solid #c0f56f;font-weight:600}
 QPushButton#primary:hover{background:#d6ff96}
+QPushButton#primary:disabled{background:#1b2228;color:#8996a3;border:1px solid #303a41;font-weight:400}
 QPushButton#nav{text-align:left;padding:12px 10px;border:none;background:transparent;color:#a8b6c1}
 QPushButton#nav:hover{background:#20272f}
 QPushButton#nav:checked{background:#2b3927;color:#c0f56f;font-weight:600}
@@ -246,3 +247,34 @@ def fill(w, rows):
             if j == 1:
                 cell.setForeground(QColor(AQUA if str(t) == "200" else RED))
             w.setItem(i, j, cell)
+
+
+class MarkdownView(QTextEdit):
+    """Display untrusted plain text or Markdown without loading linked resources."""
+
+    def __init__(self):
+        super().__init__()
+        self.setReadOnly(True)
+        self.source = ""
+
+    def loadResource(self, kind, url):
+        return QByteArray()
+
+    def show_markdown(self, source):
+        import re
+
+        self.source = source
+        if not re.search(
+            r"(?m)^\s*(?:#{1,6}\s|[-*+]\s|[0-9]+[.)]\s)|\*\*|\x60", source
+        ):
+            super().setPlainText(source)
+        else:
+            features = QTextDocument.MarkdownFeature
+            self.document().setMarkdown(
+                source, features.MarkdownDialectGitHub | features.MarkdownNoHTML
+            )
+        self.moveCursor(QTextCursor.Start)
+
+    def setPlainText(self, text):
+        self.source = text
+        super().setPlainText(text)

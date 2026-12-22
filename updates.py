@@ -15,14 +15,27 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch(url):
+def fetch(url, progress=None):
     req = urllib.request.Request(
         url, headers={"User-Agent": "Tachyon-Ollama-Bridge/" + CURRENT}
     )
     with urllib.request.build_opener(NoRedirect()).open(req, timeout=18) as resp:
         if resp.status != 200:
             raise ValueError("Неожиданный ответ GitHub")
-        data = resp.read(MAX + 1)
+        total = int(resp.headers.get("Content-Length", 0))
+        if total > MAX:
+            raise ValueError("Архив слишком большой")
+        buffer = bytearray()
+        while len(buffer) <= MAX:
+            chunk = resp.read(32768)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if progress:
+                progress("download", len(buffer), total)
+        data = bytes(buffer)
+        if total and len(data) != total:
+            raise ValueError("Загрузка прервана")
     if len(data) > MAX:
         raise ValueError("Ответ GitHub слишком большой")
     return data
@@ -50,7 +63,12 @@ def latest(testing):
         choices.append(
             dict(
                 version=tag[1:],
-                notes=body[:24000],
+                notes="\n".join(
+                    line
+                    for line in body.splitlines()
+                    if not line.startswith("Bridge-SHA256:")
+                )[:24000],
+                published=r.get("published_at"),
                 sha=hashes[0] if len(hashes) == 1 else None,
                 pre=bool(r.get("prerelease")),
             )
@@ -87,7 +105,7 @@ def unpack(raw, v):
     return result
 
 
-def download(release):
+def download(release, progress=None):
     v = release["version"]
     if (
         not re.fullmatch(slots.VERSION_RE, v)
@@ -95,5 +113,13 @@ def download(release):
         or not release["sha"]
     ):
         raise ValueError("Нужен более новый выпуск с контрольной суммой")
-    raw = fetch("https://codeload.github.com/" + REPO + "/zip/refs/tags/v" + v)
-    return slots.stage(unpack(raw, v), release["sha"])
+    url = "https://codeload.github.com/" + REPO + "/zip/refs/tags/v" + v
+    raw = fetch(url, progress) if progress else fetch(url)
+    if progress:
+        progress("verify", 0, 0)
+    files = unpack(raw, v)
+    if slots.digest(files) != release["sha"]:
+        raise ValueError("Контрольная сумма SHA-256 не совпадает")
+    if progress:
+        progress("stage", 0, 0)
+    return slots.stage(files, release["sha"])

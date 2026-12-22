@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.5.0 • Windows"""
+"""Tachyon Ollama Bridge 0.5.1 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -229,7 +229,7 @@ class Panel(QMainWindow, UpdatePanel):
         self.diffbtn = btn("Сравнить с исходным", self.retry_diff)
         self.diffbtn.hide()
         v.addWidget(self.diffbtn)
-        self.answer = QPlainTextEdit()
+        self.answer = MarkdownView()
         self.answer.setReadOnly(True)
         self.answer.setMinimumHeight(230)
         self.answer.setStyleSheet("font-size:15px;padding:13px")
@@ -612,7 +612,7 @@ class Panel(QMainWindow, UpdatePanel):
         self.diffbtn.setText("Сравнить с исходным")
         self.selected = r
         self.follow = r is self.latest
-        self.answer.setPlainText(r["answer"] if r else "")
+        self.answer.show_markdown(r["answer"] if r else "")
         self.caption.setText(
             f"{clock(r['time'])}   /   {r['model']}   /   {r['profile']}   /   {num(r['total'])} токенов  /  {reports.quality(r)}"
             if r
@@ -641,12 +641,12 @@ class Panel(QMainWindow, UpdatePanel):
         )
 
     def copy_report(self):
-        if self.answer.toPlainText():
-            QApplication.clipboard().setText(self.answer.toPlainText())
+        if self.answer.source:
+            QApplication.clipboard().setText(self.answer.source)
             self.footer.setText("Скопировано")
 
     def export(self, ext):
-        text = self.answer.toPlainText()
+        text = self.answer.source if ext == "md" else self.answer.toPlainText()
         if not text:
             return self.warn("Пока нет текста для сохранения.")
         name, _ = QFileDialog.getSaveFileName(
@@ -997,7 +997,9 @@ class Panel(QMainWindow, UpdatePanel):
             except queue.Empty:
                 break
             x = args[0]
-            if k == "update":
+            if k == "update_progress":
+                self.update_progress(*x)
+            elif k == "update":
                 self.update_result(x)
             elif k == "stats":
                 self.data = x
@@ -1089,6 +1091,7 @@ class Panel(QMainWindow, UpdatePanel):
                 else None
             )
         )
+        t.messageClicked.connect(self.show_updates)
         t.show()
         self.tray = t
 

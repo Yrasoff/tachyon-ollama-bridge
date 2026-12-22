@@ -4,7 +4,7 @@ from unittest.mock import patch
 import slots, updates
 
 
-def archive(files, version="0.5.1"):
+def archive(files, version="0.5.2"):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as out:
         for name, value in files.items():
@@ -21,9 +21,9 @@ class UpdateTests(unittest.TestCase):
         self.files = slots.read_files(src)
         for name in (*slots.FILES, "slots.py", "launch.py"):
             (self.root / name).write_bytes((src / name).read_bytes())
-        self.files["VERSION"] = b"0.5.1\n"
+        self.files["VERSION"] = b"0.5.2\n"
         self.key = slots.digest(self.files)
-        self.release = dict(version="0.5.1", sha=self.key)
+        self.release = dict(version="0.5.2", sha=self.key)
         root = patch.object(slots, "ROOT", self.root)
         root.start()
         self.addCleanup(root.stop)
@@ -41,6 +41,7 @@ class UpdateTests(unittest.TestCase):
         ]
         with patch.object(updates, "fetch", return_value=json.dumps(data).encode()):
             self.assertEqual(updates.latest(True)["sha"], self.key)
+            self.assertEqual(updates.latest(True)["notes"], "notes")
             self.assertEqual(updates.latest(False)["version"], "0.5.9")
             self.assertIsNone(updates.latest(False)["sha"])
 
@@ -48,12 +49,12 @@ class UpdateTests(unittest.TestCase):
         with patch.object(updates, "fetch", return_value=archive(self.files)) as fetch:
             token = updates.download(self.release)
             fetch.assert_called_once_with(
-                "https://codeload.github.com/Yrasoff/tachyon-ollama-bridge/zip/refs/tags/v0.5.1"
+                "https://codeload.github.com/Yrasoff/tachyon-ollama-bridge/zip/refs/tags/v0.5.2"
             )
         self.assertEqual(slots.state()["active"], slots.BASE)
         slots.switch(token)
         path, _ = slots.begin()
-        self.assertEqual(slots.version(path), "0.5.1")
+        self.assertEqual(slots.version(path), "0.5.2")
         slots.ready()
         self.assertEqual(slots.state()["previous"], slots.BASE)
         slots.switch(slots.BASE)
@@ -78,9 +79,9 @@ class UpdateTests(unittest.TestCase):
     def test_bad_zip(self):
         for name in ["../other", "C:\\bad", "/escape"]:
             with self.assertRaises(ValueError):
-                updates.unpack(archive({**self.files, name: b"x"}), "0.5.1")
+                updates.unpack(archive({**self.files, name: b"x"}), "0.5.2")
         with self.assertRaises(ValueError):
-            updates.unpack(archive({}), "0.5.1")
+            updates.unpack(archive({}), "0.5.2")
 
     def test_deps(self):
         self.files["requirements.txt"] = b"different"
@@ -118,7 +119,7 @@ socket.socket.connect=lambda *args: (_ for _ in ()).throw(OSError("offline"))
 socket.socket.bind=lambda *args: (_ for _ in ()).throw(OSError("offline"))
 launch.main()
 """
-        for ver, key in [("0.5.1", token), ("0.5.0", slots.BASE)]:
+        for ver, key in [("0.5.2", token), (updates.CURRENT, slots.BASE)]:
             if key == slots.BASE:
                 slots.switch(key)
             proc = subprocess.run(
