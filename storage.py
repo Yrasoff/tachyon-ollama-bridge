@@ -5,7 +5,9 @@ import core as b
 DATA = b.DATA
 SET = DATA / "settings.json"
 DB = DATA / "requests04.json"
-APP = Path(__file__).with_name("app.py").resolve()
+import slots
+
+APP = slots.ROOT / "launch.py"
 PROFILES = {
     "Стандартный": "",
     "Системный администратор": b.DEFAULT["prompt"]
@@ -46,8 +48,8 @@ def save_config(c):
     b.validate(c)
     if SET.exists() and not (DATA / "settings-before-04.json").exists():
         shutil.copyfile(SET, DATA / "settings-before-04.json")
-    if SET.exists() and not (DATA / "settings-before-042.json").exists():
-        shutil.copyfile(SET, DATA / "settings-before-042.json")
+    if SET.exists() and not (DATA / "settings-before-050.json").exists():
+        shutil.copyfile(SET, DATA / "settings-before-050.json")
     atomic(SET, c)
 
 

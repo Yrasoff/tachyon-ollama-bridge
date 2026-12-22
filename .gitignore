@@ -21,3 +21,6 @@ build/
 dist/
 .vscode/
 .idea/
+
+.bridge-state.json
+.bridge-versions/

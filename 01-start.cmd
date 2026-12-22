@@ -5,4 +5,4 @@ if not exist ".venv04\Scripts\pythonw.exe" (
   pause
   exit /b 1
 )
-start "" "%~dp0.venv04\Scripts\pythonw.exe" -B "%~dp0app.py"
+start "" "%~dp0.venv04\Scripts\pythonw.exe" -B "%~dp0launch.py"

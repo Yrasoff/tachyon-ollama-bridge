@@ -1,8 +1,17 @@
-"""Tachyon Ollama Bridge 0.4.2 • Windows"""
+"""Tachyon Ollama Bridge 0.5.0 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
+
+if __name__ == "__main__":
+    from launch import main
+
+    main()
+    sys.exit(0)
+
 from ui import *
+import slots, updates
+from update_panel import UpdatePanel
 import core as b
 import reports
 from storage import (
@@ -22,10 +31,10 @@ from metrics import worker, sample, owner
 from collections import deque
 
 
-class Panel(QMainWindow):
+class Panel(QMainWindow, UpdatePanel):
     def __init__(self, launch=True):
         super().__init__()
-        self.setWindowTitle("Tachyon Ollama Bridge  •  0.4.2")
+        self.setWindowTitle(f"Tachyon Ollama Bridge  •  {updates.CURRENT}")
         self.setWindowIcon(icon())
         self.resize(1190, 785)
         self.setMinimumSize(920, 595)
@@ -65,12 +74,13 @@ class Panel(QMainWindow):
         layout.addWidget(rail)
         nav = QVBoxLayout(rail)
         nav.setContentsMargins(15, 25, 15, 20)
-        nav.setSpacing(7)
+        nav.setSpacing(4)
         mark = label()
         mark.setPixmap(icon().pixmap(35, 35))
         nav.addLayout(row(mark, label("Tachyon", "value"), None))
-        nav.addWidget(label("Ollama Bridge    /    0.4.2", "sub"))
-        nav.addSpacing(23)
+        self.version_label = label(f"Bridge  {updates.CURRENT}", "sub")
+        nav.addWidget(self.version_label)
+        nav.addSpacing(6)
         self.pages = QStackedWidget()
         self.links = []
         self.names = [
@@ -81,6 +91,7 @@ class Panel(QMainWindow):
             "История",
             "Инструкция ИИ",
             "Настройки",
+            "Обновления",
         ]
         for i, n in enumerate(self.names):
             k = btn(f" {i + 1:02}    {n}", lambda j=i: self.go(j))
@@ -120,6 +131,7 @@ class Panel(QMainWindow):
             self.history,
             self.instructions,
             self.preferences,
+            self.update_page,
         ]:
             page = QWidget()
             v = QVBoxLayout(page)
@@ -149,6 +161,8 @@ class Panel(QMainWindow):
             self.running = True
             self.start()
             worker(self.watch)
+            if self.auto_check.isChecked():
+                QTimer.singleShot(1700, self.check_update)
             if "--startup" in sys.argv and self.tray and self.s and self.cfg["ssh"]:
                 QTimer.singleShot(500, self.hide_tray)
 
@@ -935,7 +949,7 @@ class Panel(QMainWindow):
         s.start()
         self.up.setText("●  127.0.0.1:11435")
         self.up.setStyleSheet("color:" + LIME)
-        self.log("Bridge 0.4.2 запущен · " + s.cfg["model"])
+        self.log(f"Bridge {updates.CURRENT} запущен · " + s.cfg["model"])
         if s.cfg["ssh"]:
             self.tunnel = b.Tunnel(s, lambda state: self.q.put(("ssh", s, state)))
             worker(self.tunnel.run)
@@ -983,7 +997,9 @@ class Panel(QMainWindow):
             except queue.Empty:
                 break
             x = args[0]
-            if k == "stats":
+            if k == "update":
+                self.update_result(x)
+            elif k == "stats":
                 self.data = x
                 self.update_metrics()
             elif k == "test":
@@ -1061,7 +1077,7 @@ class Panel(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         t = QSystemTrayIcon(self.windowIcon(), self)
-        t.setToolTip("Tachyon Ollama Bridge 0.4.2")
+        t.setToolTip(f"Tachyon Ollama Bridge {updates.CURRENT}")
         menu = QMenu(self)
         menu.addAction("Открыть", self.restore)
         menu.addAction("Выход", self.quit)
@@ -1106,30 +1122,14 @@ class Panel(QMainWindow):
         QApplication.quit()
 
 
-def main():
-    DATA.mkdir(parents=True, exist_ok=True)
-    app = QApplication(sys.argv)
+def run(app):
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     app.setApplicationName("Tachyon Ollama Bridge")
     app.setWindowIcon(icon())
-    lock = QLockFile(str(DATA / "bridge04.lock"))
-    lock.setStaleLockTime(0)
-    if not lock.tryLock(100):
-        (DATA / "show04").touch()
-        return
-    try:
-        window = Panel()
-        window.show()
-        app.aboutToQuit.connect(window.quit)
-
-        app.exec()
-    except Exception as e:
-        QMessageBox.critical(None, "Bridge 0.4.2", str(e))
-        raise
-    finally:
-        lock.unlock()
-
-
-if __name__ == "__main__":
-    main()
+    window = Panel()
+    window.show()
+    app.aboutToQuit.connect(window.quit)
+    slots.ready()
+    app.exec()
+    return window.target

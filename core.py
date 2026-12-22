@@ -1,6 +1,6 @@
 """Loopback-only Tachyon bridge. No request bodies in logs."""
 
-import reports
+import reports, updates
 import http.client as http
 import json, os, re, threading, time, uuid, subprocess, shutil, ipaddress
 from pathlib import Path
@@ -175,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(
                 200,
                 dict(
-                    bridge="0.4.2",
+                    bridge=updates.CURRENT,
                     model=self.server.cfg["model"],
                     reasoning_effort="none",
                     session=self.server.sid,

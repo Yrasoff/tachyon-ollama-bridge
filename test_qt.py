@@ -50,7 +50,7 @@ class QtTests(unittest.TestCase):
 
     def test_ui(self):
         w = self.w
-        for i in range(7):
+        for i in range(8):
             w.links[i].click()
             self.a.processEvents()
             self.assertEqual(w.pages.currentIndex(), i)
@@ -191,3 +191,20 @@ class QtTests(unittest.TestCase):
         self.assertEqual(len(row["missing"]), 7)
         w.profiles.setCurrentText("Краткий анализ")
         self.assertNotIn("6/7", w.lastcheck.text())
+
+    def test_updates(self):
+        w = self.w
+        w.go(7)
+        w.update_result(
+            ("check", dict(version="0.5.1", notes="Test", sha="f" * 64, pre=True), None)
+        )
+        self.assertTrue(w.install_btn.isEnabled())
+        self.assertIn("0.5.1", w.available.text())
+        w.channel.setCurrentIndex(0)
+        self.assertFalse(w.install_btn.isEnabled())
+        self.assertFalse(storage.load()["testing"])
+        w.auto_check.setChecked(False)
+        self.assertFalse(storage.load()["auto_check"])
+        w.update_result(("check", None, "offline"))
+        self.assertIn("offline", w.update_status.text())
+        self.assertFalse(w.install_btn.isEnabled())
