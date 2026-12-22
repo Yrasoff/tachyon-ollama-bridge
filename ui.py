@@ -24,8 +24,8 @@ QPushButton#primary:hover{background:#d6ff96}
 QPushButton#nav{text-align:left;padding:12px 10px;border:none;background:transparent;color:#a8b6c1}
 QPushButton#nav:hover{background:#20272f}
 QPushButton#nav:checked{background:#2b3927;color:#c0f56f;font-weight:600}
-QTextEdit,QPlainTextEdit,QLineEdit,QComboBox,QSpinBox,QListWidget,QTableWidget{background:#151b20;border:1px solid #313d46;selection-background-color:#355952;selection-color:white;border-radius:8px;padding:7px}
-QLineEdit,QComboBox,QSpinBox{min-height:21px}
+QTextEdit,QPlainTextEdit,QLineEdit,QComboBox,QDoubleSpinBox,QSpinBox,QListWidget,QTableWidget{background:#151b20;border:1px solid #313d46;selection-background-color:#355952;selection-color:white;border-radius:8px;padding:7px}
+QLineEdit,QComboBox,QDoubleSpinBox,QSpinBox{min-height:21px}
 QLineEdit:focus,QPlainTextEdit:focus,QComboBox:focus{border-color:#71c5aa}
 QCheckBox{spacing:9px;padding:5px 0}
 QCheckBox::indicator{width:17px;height:17px;border-radius:5px;background:#1a2229;border:1px solid #65717a}

@@ -136,3 +136,30 @@ class QtTests(unittest.TestCase):
             self.assertIn(self.old["prompt"], mock.payload["messages"][0]["content"])
             w.stop()
             mock.shutdown()
+
+    def test_versions(self):
+        w = self.w
+        w.profiles.setCurrentText("Системный администратор")
+        self.assertEqual(w.outline.count(), 7)
+        self.assertFalse(w.repair.isChecked())
+        w.repair.setChecked(True)
+        w.apply_profile()
+        self.assertTrue(storage.load()["repair"])
+        self.assertEqual(storage.load()["custom"], self.old["prompt"])
+        r = dict(
+            answer="A\nB",
+            original="A",
+            time=time.time(),
+            model="M",
+            profile="P",
+            total=5,
+        )
+        w.show_report(r)
+        w.retry_diff()
+        self.assertIn("+B", w.answer.toPlainText())
+        w.retry_diff()
+        self.assertEqual(w.answer.toPlainText(), r["answer"])
+        storage.save_rows([r], w.cfg)
+        self.assertNotIn("original", storage.read_rows()[0])
+        storage.save_rows([r], dict(w.cfg, reports=True))
+        self.assertEqual(storage.read_rows()[0]["original"], "A")

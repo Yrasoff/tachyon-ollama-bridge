@@ -1,9 +1,10 @@
-"""Tachyon Ollama Bridge 0.4 • Windows"""
+"""Tachyon Ollama Bridge 0.4.1 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
 from ui import *
 import core as b
+import reports
 from storage import (
     DATA,
     SET,
@@ -24,7 +25,7 @@ from collections import deque
 class Panel(QMainWindow):
     def __init__(self, launch=True):
         super().__init__()
-        self.setWindowTitle("Tachyon Ollama Bridge  •  0.4")
+        self.setWindowTitle("Tachyon Ollama Bridge  •  0.4.1")
         self.setWindowIcon(icon())
         self.resize(1190, 785)
         self.setMinimumSize(920, 595)
@@ -67,7 +68,7 @@ class Panel(QMainWindow):
         mark = label()
         mark.setPixmap(icon().pixmap(35, 35))
         nav.addLayout(row(mark, label("Tachyon", "value"), None))
-        nav.addWidget(label("Ollama Bridge    /    0.4", "sub"))
+        nav.addWidget(label("Ollama Bridge    /    0.4.1", "sub"))
         nav.addSpacing(23)
         self.pages = QStackedWidget()
         self.links = []
@@ -210,6 +211,9 @@ class Panel(QMainWindow):
         self.caption = label("", "sub")
         self.caption.setWordWrap(True)
         v.addWidget(self.caption)
+        self.diffbtn = btn("Сравнить с исходным", self.retry_diff)
+        self.diffbtn.hide()
+        v.addWidget(self.diffbtn)
         self.answer = QPlainTextEdit()
         self.answer.setReadOnly(True)
         self.answer.setMinimumHeight(230)
@@ -296,7 +300,9 @@ class Panel(QMainWindow):
         )
 
     def history(self, v):
-        self.hist = table(["Дата", "HTTP", "Токены", "Отчёт", "Профиль", "Модель"])
+        self.hist = table(
+            ["Дата", "HTTP", "Токены", "Отчёт", "Разделы", "Профиль", "Модель"]
+        )
         self.hist.setSelectionMode(QAbstractItemView.ExtendedSelection)
         v.addWidget(self.hist, 1)
         self.hist.cellDoubleClicked.connect(lambda *_: self.open_selected())
@@ -325,7 +331,51 @@ class Panel(QMainWindow):
         self.prompt = QPlainTextEdit()
         self.prompt.setMinimumHeight(225)
         v.addLayout(row(label("Профиль"), self.profiles, None, self.count))
-        v.addWidget(self.prompt, 1)
+        columns = QHBoxLayout()
+        columns.addWidget(self.prompt, 65)
+        panel = QFrame()
+        panel.setObjectName("card")
+        right = QVBoxLayout(panel)
+        right.setSpacing(7)
+        right.addWidget(label("Генерация", "section"))
+        self.temp = QDoubleSpinBox()
+        self.temp.setRange(-0.1, 2)
+        self.temp.setSingleStep(0.1)
+        self.temp.setSpecialValueText("Авто")
+        self.temp.setValue(self.cfg["temperature"])
+        self.maximum = QSpinBox()
+        self.maximum.setRange(0, 131072)
+        self.maximum.setSpecialValueText("Авто")
+        self.maximum.setValue(self.cfg["output_limit"])
+        right.addLayout(row(label("Температура"), None, self.temp))
+        right.addLayout(row(label("Лимит токенов"), None, self.maximum))
+        right.addWidget(label("Авто сохраняет параметры запроса.", "sub"))
+        self.checkparts = QCheckBox("Проверять разделы")
+        self.repair = QCheckBox("Дополнить за один повтор")
+        self.checkparts.setChecked(self.cfg["check_sections"])
+        self.repair.setChecked(self.cfg["repair"])
+        self.budget = QSpinBox()
+        self.budget.setRange(10, 165)
+        self.budget.setSuffix(" с")
+        self.budget.setValue(self.cfg["budget"])
+        self.budget.setToolTip(
+            "Общий бюджет для повтора. Укажите меньше таймаута Tachyon."
+        )
+        for box in (self.checkparts, self.repair):
+            right.addWidget(box)
+            box.toggled.connect(self.length)
+        right.addLayout(row(label("Бюджет времени"), None, self.budget))
+        self.sections_label = label("", "sub")
+        right.addWidget(self.sections_label)
+        self.outline = QListWidget()
+        self.outline.setMinimumHeight(78)
+        self.outline.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right.addWidget(self.outline, 1)
+        self.lastcheck = label("", "sub", AQUA)
+        self.lastcheck.setWordWrap(True)
+        right.addWidget(self.lastcheck)
+        columns.addWidget(panel, 35)
+        v.addLayout(columns, 1)
         self.prompt.textChanged.connect(self.length)
         self.profiles.currentTextChanged.connect(self.profile)
         self.profile(self.prev, True)
@@ -405,6 +455,16 @@ class Panel(QMainWindow):
         self.length()
 
     def length(self):
+        self.repair.setEnabled(self.checkparts.isChecked())
+        self.budget.setEnabled(self.checkparts.isChecked() and self.repair.isChecked())
+        items = reports.template(self.prompt.toPlainText())
+        self.sections_label.setText(f"Разделы шаблона · {len(items)}")
+        self.outline.clear()
+        for n, title in items.items():
+            item = QListWidgetItem(n + ". " + title, self.outline)
+            item.setToolTip(title)
+        if not items:
+            self.outline.addItem("Нет заголовков вида ## 1. Тема")
         self.count.setText(f"{len(self.prompt.toPlainText())} / 4000 символов")
 
     def clone_profile(self):
@@ -428,6 +488,11 @@ class Panel(QMainWindow):
         if name == "Пользовательский":
             self.custom = self.prompt.toPlainText()
         c.update(
+            check_sections=self.checkparts.isChecked(),
+            repair=self.repair.isChecked(),
+            budget=self.budget.value(),
+            temperature=self.temp.value() if self.temp.value() >= 0 else -1,
+            output_limit=self.maximum.value(),
             custom=self.custom,
             prompt=self.prompt.toPlainText(),
             profile=name,
@@ -493,13 +558,36 @@ class Panel(QMainWindow):
         QMessageBox.warning(self, "Tachyon Bridge", s)
 
     def show_report(self, r):
+        self.diffbtn.setVisible(bool(r and r.get("original")))
+        self.diffbtn.setText("Сравнить с исходным")
         self.selected = r
         self.follow = r is self.latest
         self.answer.setPlainText(r["answer"] if r else "")
         self.caption.setText(
-            f"{clock(r['time'])}   /   {r['model']}   /   {r['profile']}   /   {num(r['total'])} токенов"
+            f"{clock(r['time'])}   /   {r['model']}   /   {r['profile']}   /   {num(r['total'])} токенов  /  {reports.quality(r)}"
             if r
             else "Нет завершённых отчётов"
+        )
+
+    def retry_diff(self):
+        r = self.selected
+        if not r or not r.get("original"):
+            return
+        if self.diffbtn.text() == "Вернуться к отчёту":
+            self.show_report(r)
+            return
+        self.follow = False
+        self.diffbtn.setText("Вернуться к отчёту")
+        self.answer.setPlainText(
+            "\n".join(
+                difflib.unified_diff(
+                    r["original"].splitlines(),
+                    r["answer"].splitlines(),
+                    "Исходный",
+                    "Дополненный",
+                    lineterm="",
+                )
+            )
         )
 
     def copy_report(self):
@@ -548,6 +636,7 @@ class Panel(QMainWindow):
             lineterm="",
         )
         self.answer.setPlainText("\n".join(diff) or "Тексты совпадают")
+        self.diffbtn.hide()
         self.follow = False
         self.caption.setText("Сравнение   /   − предыдущий текст     + новый текст")
         self.go(1)
@@ -662,11 +751,14 @@ class Panel(QMainWindow):
                     x["code"],
                     num(x["total"]),
                     desc,
+                    reports.quality(x),
                     x["profile"],
                     x["model"],
                 )
             )
         fill(self.hist, items)
+        last = next((x for x in reversed(self.rows) if x.get("required")), {})
+        self.lastcheck.setText("Последняя проверка · " + reports.quality(last))
 
     def update_metrics(self):
         d = self.data
@@ -709,9 +801,11 @@ class Panel(QMainWindow):
         pct = 100 * total / self.ctx if total and self.ctx else 0
         ctx.put(
             f"{pct:.1f} %" if pct else (num(self.ctx) if self.ctx else "—"),
-            f"{num(total)} / {num(self.ctx)}"
-            if pct
-            else ("токенов доступно" if self.ctx else "Модель не загружена"),
+            (
+                f"{num(total)} / {num(self.ctx)}"
+                if pct
+                else ("токенов доступно" if self.ctx else "Модель не загружена")
+            ),
             pct,
         )
         if d.get("size"):
@@ -780,7 +874,7 @@ class Panel(QMainWindow):
         s.start()
         self.up.setText("●  127.0.0.1:11435")
         self.up.setStyleSheet("color:" + LIME)
-        self.log("Bridge 0.4 запущен · " + s.cfg["model"])
+        self.log("Bridge 0.4.1 запущен · " + s.cfg["model"])
         if s.cfg["ssh"]:
             self.tunnel = b.Tunnel(s, lambda state: self.q.put(("ssh", s, state)))
             worker(self.tunnel.run)
@@ -846,7 +940,13 @@ class Panel(QMainWindow):
                     self.latest = r
                     if self.follow:
                         self.show_report(r)
-                self.session.append({key: v for key, v in r.items() if key != "answer"})
+                self.session.append(
+                    {
+                        key: v
+                        for key, v in r.items()
+                        if key not in ("answer", "original")
+                    }
+                )
                 self.rows.append(r)
                 self.rows = self.rows[-300:]
                 if r["total"]:
@@ -858,6 +958,18 @@ class Panel(QMainWindow):
                 self.refresh()
                 self.update_metrics()
             elif k == "log":
+                if (
+                    self.ctx
+                    and "HTTP 200" in x
+                    and self.lastrow
+                    and self.lastrow.get("model") == self.cfg["model"]
+                    and not x.startswith("Тест")
+                ):
+                    import re
+
+                    tokens = re.search(r"токены [0-9]+/[0-9]+/([0-9]+)", x)
+                    if tokens:
+                        x += f" | контекст {100*int(tokens[1])/self.ctx:.1f}% из {self.ctx}"
                 self.log(x, "Запросы" if "HTTP 200" in x else "Ошибки")
             elif k == "ssh" and self.s is x:
                 state = args[1]
@@ -887,7 +999,7 @@ class Panel(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         t = QSystemTrayIcon(self.windowIcon(), self)
-        t.setToolTip("Tachyon Ollama Bridge 0.4")
+        t.setToolTip("Tachyon Ollama Bridge 0.4.1")
         menu = QMenu(self)
         menu.addAction("Открыть", self.restore)
         menu.addAction("Выход", self.quit)
@@ -951,7 +1063,7 @@ def main():
 
         app.exec()
     except Exception as e:
-        QMessageBox.critical(None, "Bridge 0.4", str(e))
+        QMessageBox.critical(None, "Bridge 0.4.1", str(e))
         raise
     finally:
         lock.unlock()

@@ -1,0 +1,137 @@
+import json, time, unittest, threading
+from unittest.mock import Mock, patch
+import core as b, reports as r, storage
+
+PROMPT = storage.PROFILES["Системный администратор"]
+T = r.template(PROMPT)
+
+
+def section(n):
+    return f"## {n}. {T[str(n)]}\nДанные {n}"
+
+
+SIX = "\n".join(section(n) for n in range(1, 7))
+
+
+def response(content, reason="stop", **kw):
+    return json.dumps(
+        dict(choices=[dict(message=dict(content=content, **kw), finish_reason=reason)])
+    ).encode()
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = dict(b.DEFAULT, assist=True, prompt=PROMPT, repair=True)
+        self.ask = Mock(return_value=(200, response(section(7))))
+        self.stats = {}
+
+    def run_review(self, text=SIX, age=0):
+        raw = response(text)
+        self.original = raw
+        return r.review(
+            self.cfg,
+            raw,
+            b.decode(200, raw)[1],
+            self.cfg,
+            self.stats,
+            time.monotonic() - age,
+            self.ask,
+        )
+
+    def test_check_only(self):
+        self.cfg["repair"] = False
+        self.assertEqual(self.run_review()[1], SIX)
+        self.assertEqual(r.quality(self.stats), "6/7 · нет № 7")
+        self.ask.assert_not_called()
+
+    def test_json(self):
+        raw, fixed = self.run_review(
+            json.dumps(dict(analysis=SIX, actions=[], score=1))
+        )
+        obj = json.loads(json.loads(raw)["choices"][0]["message"]["content"])
+        self.assertEqual(obj, dict(analysis=fixed, actions=[], score=1))
+        self.assertEqual(self.stats["original"], SIX)
+        self.assertIn("6/7 → 7/7", r.quality(self.stats))
+        self.ask.assert_called_once()
+        self.assertNotIn("tools", self.ask.call_args.args[0])
+
+    def test_normal(self):
+        self.run_review(SIX + "\n" + section(7))
+        self.ask.assert_not_called()
+
+    def test_middle(self):
+        self.ask.return_value = (200, response(section(2)))
+        _, out = self.run_review((SIX + "\n" + section(7)).replace(section(2), ""))
+        self.assertEqual(list(r.template(out)), list(T))
+
+    def test_empty(self):
+        _, out = self.run_review(SIX + "\n## 7. Итоговое заключение")
+        self.assertEqual(out.count("## 7."), 1)
+        self.assertIn("Данные 7", out)
+
+    def test_disabled(self):
+        self.cfg["check_sections"] = False
+        self.run_review()
+        self.assertFalse(self.stats)
+        self.ask.assert_not_called()
+
+    def test_fallback(self):
+        for result in [
+            (200, response(section(1))),
+            (200, response(section(7), "length")),
+            (500, b""),
+            (200, b"{"),
+            (200, response(section(7), tool_calls=[{}])),
+        ]:
+            self.ask.return_value = result
+            self.assertEqual(self.run_review(), (self.original, SIX))
+        self.ask.side_effect = TimeoutError
+        self.assertEqual(self.run_review(), (self.original, SIX))
+
+    def test_budget(self):
+        self.run_review(age=160)
+        self.ask.assert_not_called()
+
+    def test_template(self):
+        self.assertEqual(len(T), 7)
+        self.assertFalse(r.template("1. Правило\n2. Правило"))
+        self.assertFalse(r.template("## 1. A\n## 1. B"))
+        self.assertFalse(r.missing({"1": "Заголовок"}, "\\## 1\\. ЗАГОЛОВОК\nДа"))
+
+    def test_http(self):
+        events = []
+        logs = []
+        with b.ThreadingHTTPServer((b.HOST, 0), b.Handler) as s:
+            port_patch = patch.object(b, "PORT", s.server_port)
+            port_patch.start()
+            self.addCleanup(port_patch.stop)
+            s.cfg = dict(self.cfg, temperature=0.15, output_limit=1536)
+            s.event = lambda *a: events.append(a)
+            s.log = lambda text, *a: logs.append(text)
+            threading.Thread(target=s.serve_forever, args=(0.01,), daemon=True).start()
+            query = b.query
+            try:
+                with patch.object(
+                    b,
+                    "query",
+                    side_effect=[(200, response(SIX)), (200, response(section(7)))],
+                ) as q:
+                    code, raw = query(
+                        b.CHAT,
+                        dict(
+                            model=s.cfg["model"],
+                            messages=[dict(role="user", content="hello")],
+                        ),
+                        port=s.server_port,
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertIn(section(7), b.decode(code, raw)[1])
+                    self.assertEqual(q.call_count, 2)
+                    req = q.call_args_list[0].args[1]
+                    self.assertEqual(
+                        (req["temperature"], req["max_tokens"]), (0.15, 1536)
+                    )
+                    self.assertNotIn("Данные", str(logs))
+                    self.assertIn("6/7 → 7/7", logs[0])
+            finally:
+                s.shutdown()
