@@ -163,3 +163,31 @@ class QtTests(unittest.TestCase):
         self.assertNotIn("original", storage.read_rows()[0])
         storage.save_rows([r], dict(w.cfg, reports=True))
         self.assertEqual(storage.read_rows()[0]["original"], "A")
+
+    def test_recheck_local(self):
+        from test_reports import SIX
+
+        w = self.w
+        w.profiles.setCurrentText("Системный администратор")
+        w.apply_profile()
+        row = dict(
+            answer=SIX.replace("## ", ""),
+            required=7,
+            missing=list("1234567"),
+            model="m",
+            time=time.time(),
+            profile="p",
+            code=200,
+            total=1,
+        )
+        w.rows.append(row)
+        w.refresh()
+        w.hist.selectRow(0)
+        with patch.object(b, "query") as query:
+            w.recheck()
+            query.assert_not_called()
+        self.assertIn("6/7", w.caption.text())
+        self.assertIn("нет", w.outline.item(6).text())
+        self.assertEqual(len(row["missing"]), 7)
+        w.profiles.setCurrentText("Краткий анализ")
+        self.assertNotIn("6/7", w.lastcheck.text())

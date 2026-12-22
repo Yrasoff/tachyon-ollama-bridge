@@ -175,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(
                 200,
                 dict(
-                    bridge="0.4.1",
+                    bridge="0.4.2",
                     model=self.server.cfg["model"],
                     reasoning_effort="none",
                     session=self.server.sid,
@@ -263,6 +263,10 @@ class Handler(BaseHTTPRequestHandler):
                 tools=bool(data.get("tools")),
                 probe=probe,
             )
+            temp = data.get("temperature")
+            limit = data.get("max_completion_tokens", data.get("max_tokens"))
+            stats["temperature"] = temp if type(temp) in (float, int) else "авто"
+            stats["limit_tokens"] = limit if type(limit) == int else "авто"
             event("result", (start, stats, "" if probe else answer))
             self.server.log(
                 f"{'Тест · ' if probe else ''}HTTP {status} | {elapsed:.2f} с | {n} Б | tools={bool(data.get('tools'))} | +{extra} симв. | "
@@ -271,6 +275,7 @@ class Handler(BaseHTTPRequestHandler):
                 + stats["profile"]
                 + " | "
                 + stats.get("finish", "—")
+                + f" | T={stats['temperature']} | лимит={stats['limit_tokens']}"
                 + (
                     " | разделы " + reports.quality(stats)
                     if stats.get("required")

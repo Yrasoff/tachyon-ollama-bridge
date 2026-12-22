@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.4.1 • Windows"""
+"""Tachyon Ollama Bridge 0.4.2 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -25,12 +25,13 @@ from collections import deque
 class Panel(QMainWindow):
     def __init__(self, launch=True):
         super().__init__()
-        self.setWindowTitle("Tachyon Ollama Bridge  •  0.4.1")
+        self.setWindowTitle("Tachyon Ollama Bridge  •  0.4.2")
         self.setWindowIcon(icon())
         self.resize(1190, 785)
         self.setMinimumSize(920, 595)
         self.cfg = load()
         self.rows = read_rows()
+        self.recheck_result = None
         self.session = []
         self.pending = set()
         self.latest = next((x for x in reversed(self.rows) if x.get("answer")), None)
@@ -68,7 +69,7 @@ class Panel(QMainWindow):
         mark = label()
         mark.setPixmap(icon().pixmap(35, 35))
         nav.addLayout(row(mark, label("Tachyon", "value"), None))
-        nav.addWidget(label("Ollama Bridge    /    0.4.1", "sub"))
+        nav.addWidget(label("Ollama Bridge    /    0.4.2", "sub"))
         nav.addSpacing(23)
         self.pages = QStackedWidget()
         self.links = []
@@ -309,13 +310,14 @@ class Panel(QMainWindow):
         v.addLayout(
             row(
                 btn("Открыть", self.open_selected, True),
+                btn("Проверить заново", self.recheck),
                 btn("Сравнить два", self.compare),
                 None,
                 btn("Очистить историю", self.clear),
             )
         )
         n = label(
-            "Для сравнения выделите два отчёта с Ctrl. «Память» означает, что текст доступен только до выхода. Сохранение на диск настраивается отдельно.",
+            "Повторная проверка использует применённый шаблон без обращения к Ollama. Для сравнения выделите два отчёта с Ctrl. «Память» означает, что текст доступен только до выхода. Сохранение на диск настраивается отдельно.",
             "sub",
         )
         n.setWordWrap(True)
@@ -460,9 +462,43 @@ class Panel(QMainWindow):
         items = reports.template(self.prompt.toPlainText())
         self.sections_label.setText(f"Разделы шаблона · {len(items)}")
         self.outline.clear()
+        key = reports.signature(items)
+        last = self.recheck_result
+        local = bool(last and last.get("template_id") == key)
+        if not local:
+            last = next(
+                (x for x in reversed(self.rows) if x.get("template_id") == key), {}
+            )
+        self.lastcheck.setText(
+            ("Локальная проверка · " if local else "Последняя проверка · ")
+            + reports.quality(last)
+        )
+        self.lastcheck.setStyleSheet(
+            "color:"
+            + (RED if last.get("missing") or reports.structural(last) else AQUA)
+        )
         for n, title in items.items():
             item = QListWidgetItem(n + ". " + title, self.outline)
             item.setToolTip(title)
+            if last:
+                desc = "есть"
+                if last.get("unrecognized"):
+                    desc = "?"
+                elif n in last.get("duplicates", []):
+                    desc = "повтор"
+                elif n in last.get("wrong", []):
+                    desc = "название"
+                elif n in last.get("empty", []):
+                    desc = "пусто"
+                elif n in last["missing"]:
+                    desc = "нет"
+                elif n in last.get("before", []):
+                    desc = "добавлен"
+                item.setText(desc + "   " + n + ". " + title)
+                item.setForeground(
+                    QColor(AQUA if desc in ("есть", "добавлен") else RED)
+                )
+                item.setToolTip(desc + " · " + title)
         if not items:
             self.outline.addItem("Нет заголовков вида ## 1. Тема")
         self.count.setText(f"{len(self.prompt.toPlainText())} / 4000 символов")
@@ -616,6 +652,31 @@ class Panel(QMainWindow):
             self.rows[-1 - i.row()] for i in self.hist.selectionModel().selectedRows()
         ]
 
+    def recheck(self):
+        rows = self.selections()
+        if len(rows) != 1 or not rows[0].get("answer"):
+            return self.warn("Выберите одну запись с текстом отчёта.")
+        expected = reports.template(self.cfg["prompt"]) if self.cfg["assist"] else {}
+        if not expected:
+            return self.warn(
+                "Примените профиль с пронумерованными заголовками вида ## 1. Тема."
+            )
+        r = rows[0]
+        self.recheck_result = reports.inspect_report(expected, r["answer"])
+        self.length()
+        msg = (
+            "Повторная проверка · "
+            + clock(r["time"])
+            + " · "
+            + self.cfg["profile"]
+            + " · "
+            + reports.quality(self.recheck_result)
+        )
+        self.log(msg)
+        self.show_report(r)
+        self.caption.setText(msg)
+        self.go(1)
+
     def open_selected(self):
         r = self.selections()
         if len(r) != 1 or not r[0].get("answer"):
@@ -658,6 +719,7 @@ class Panel(QMainWindow):
             return self.warn(str(e))
         self.logs.clear()
         self.rows.clear()
+        self.recheck_result = None
         self.session.clear()
         self.latest = None
         self.lastrow = None
@@ -757,8 +819,7 @@ class Panel(QMainWindow):
                 )
             )
         fill(self.hist, items)
-        last = next((x for x in reversed(self.rows) if x.get("required")), {})
-        self.lastcheck.setText("Последняя проверка · " + reports.quality(last))
+        self.length()
 
     def update_metrics(self):
         d = self.data
@@ -874,7 +935,7 @@ class Panel(QMainWindow):
         s.start()
         self.up.setText("●  127.0.0.1:11435")
         self.up.setStyleSheet("color:" + LIME)
-        self.log("Bridge 0.4.1 запущен · " + s.cfg["model"])
+        self.log("Bridge 0.4.2 запущен · " + s.cfg["model"])
         if s.cfg["ssh"]:
             self.tunnel = b.Tunnel(s, lambda state: self.q.put(("ssh", s, state)))
             worker(self.tunnel.run)
@@ -936,6 +997,7 @@ class Panel(QMainWindow):
                 if r["probe"]:
                     continue
                 if answer:
+                    self.recheck_result = None
                     r["answer"] = answer
                     self.latest = r
                     if self.follow:
@@ -999,7 +1061,7 @@ class Panel(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         t = QSystemTrayIcon(self.windowIcon(), self)
-        t.setToolTip("Tachyon Ollama Bridge 0.4.1")
+        t.setToolTip("Tachyon Ollama Bridge 0.4.2")
         menu = QMenu(self)
         menu.addAction("Открыть", self.restore)
         menu.addAction("Выход", self.quit)
@@ -1063,7 +1125,7 @@ def main():
 
         app.exec()
     except Exception as e:
-        QMessageBox.critical(None, "Bridge 0.4.1", str(e))
+        QMessageBox.critical(None, "Bridge 0.4.2", str(e))
         raise
     finally:
         lock.unlock()

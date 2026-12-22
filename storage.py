@@ -46,8 +46,8 @@ def save_config(c):
     b.validate(c)
     if SET.exists() and not (DATA / "settings-before-04.json").exists():
         shutil.copyfile(SET, DATA / "settings-before-04.json")
-    if SET.exists() and not (DATA / "settings-before-041.json").exists():
-        shutil.copyfile(SET, DATA / "settings-before-041.json")
+    if SET.exists() and not (DATA / "settings-before-042.json").exists():
+        shutil.copyfile(SET, DATA / "settings-before-042.json")
     atomic(SET, c)
 
 

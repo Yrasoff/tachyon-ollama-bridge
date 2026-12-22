@@ -132,6 +132,52 @@ class ReportTests(unittest.TestCase):
                         (req["temperature"], req["max_tokens"]), (0.15, 1536)
                     )
                     self.assertNotIn("Данные", str(logs))
+                    self.assertIn("T=0.15 | лимит=1536", logs[0])
                     self.assertIn("6/7 → 7/7", logs[0])
             finally:
                 s.shutdown()
+
+    def test_formats(self):
+        for style in (
+            "**{n}. {t}**",
+            "{n}. {t}",
+            "### {n}) **{t}:**",
+            "## **{n}. {t}**:",
+            "{n}) {t}：",
+        ):
+            text = "\n".join(style.format(n=n, t=t) + "\nОтвет" for n, t in T.items())
+            self.run_review(text)
+            self.assertEqual(r.quality(self.stats), "7/7")
+        self.ask.assert_not_called()
+
+    def test_list_items(self):
+        ans = SIX + "\n1. Проверить DNS\n2. Проверить память\n7. Другой пункт"
+        self.assertEqual(r.quality(r.inspect_report(T, ans)), "6/7 · нет № 7")
+
+    def test_unrecognized(self):
+        self.run_review("Данных мало.\n1. Проверить журнал")
+        self.assertIn("не распознаны", r.quality(self.stats))
+        self.ask.assert_not_called()
+
+    def test_order_and_duplicates(self):
+        self.run_review(section(2) + "\n" + section(1) + "\n" + section(1))
+        self.assertTrue(self.stats["unordered"])
+        self.assertEqual(self.stats["duplicates"], ["1"])
+        self.ask.assert_not_called()
+
+    def test_renamed(self):
+        self.run_review(SIX + "\n## 7. Другой заголовок\nТекст")
+        self.assertEqual(self.stats["wrong"], ["7"])
+        self.assertFalse(self.stats["absent"])
+        self.ask.assert_not_called()
+
+    def test_fenced(self):
+        fence = chr(96) * 3
+        self.assertEqual(
+            r.missing(T, SIX + "\n" + fence + "\n" + section(7) + "\n" + fence), ["7"]
+        )
+
+    def test_plain_repair(self):
+        _, out = self.run_review(SIX.replace("## ", ""))
+        self.assertIn(section(7), out)
+        self.assertIn("6/7 → 7/7", r.quality(self.stats))

@@ -3,42 +3,101 @@
 import json, re, time
 from http.client import HTTPException
 
-HEADER = re.compile(r"^[ \t]*#{1,6}[ \t]+(\d{1,3})[.)][ \t]+(.+?)\s*$")
+import hashlib
+from collections import Counter
+
+HEADER = re.compile(r"^(#{1,6}\s*)?(\d{1,3})[.)]\s+(.+)$")
 
 
-def sections(text):
-    found = []
-    fence = False
-    for line in text.splitlines():
-        if line.strip().startswith(("```", "~~~")):
-            fence = not fence
-            continue
+def clean(text):
+    return " ".join(text.strip(" *#_:\t：").split())
+
+
+def norm(text):
+    return clean(text).casefold().replace("ё", "е")
+
+
+def signature(expected):
+    return hashlib.sha256(json.dumps(list(expected.items())).encode()).hexdigest()
+
+
+def scan(text, expected=None):
+    """Plain list items are headings only when both number and title match."""
+    found, indices = [], []
+    fence = None
+    for i, line in enumerate(text.splitlines()):
+        original = line
+        line = line.strip()
         if fence:
+            if line.startswith(fence) and not line[len(fence) :].strip(fence[0] + " "):
+                fence = None
             continue
-        m = HEADER.match(line.replace("\\#", "#").replace("\\.", "."))
+        if line.startswith((chr(96) * 3, "~~~")):
+            fence = line[:3]
+            continue
+        line = re.sub(r"\\([#.*_)])", r"\1", line).replace("**", "").replace("__", "")
+        m = HEADER.match(line.strip("*_ "))
         if m:
-            title = " ".join(m[2].strip(" *#\t").split())
-            if title:
-                found.append([m[1], title, []])
-        elif found and line.strip():
-            found[-1][2].append(line)
-    return found
+            marker, n, title = m.groups()
+            title = clean(title)
+            if title and (
+                marker
+                or (expected and n in expected and norm(title) == norm(expected[n]))
+            ):
+                found.append([n, title, []])
+                indices.append(i)
+                continue
+        if found and line.strip("-* _#"):
+            found[-1][2].append(original)
+    return found, indices
 
 
 def template(prompt):
-    items = sections(prompt)
+    items, _ = scan(prompt)
     if len({n for n, _, _ in items}) != len(items):
         return {}
     return {n: title for n, title, _ in items}
 
 
-def missing(expected, answer):
-    ok = {
+def inspect_report(expected, answer):
+    parts, _ = scan(answer, expected)
+    numbers = [n for n, _, _ in parts]
+    counts = Counter(numbers)
+    valid = {
         n
-        for n, t, body in sections(answer)
-        if body and expected.get(n, "").casefold() == t.casefold()
+        for n, t, body in parts
+        if n in expected and norm(t) == norm(expected[n]) and body
     }
-    return [n for n in expected if n not in ok]
+    wrong = [n for n, t, _ in parts if n in expected and norm(t) != norm(expected[n])]
+    empty = [
+        n
+        for n, t, body in parts
+        if n in expected and norm(t) == norm(expected[n]) and not body
+    ]
+    seen = list(dict.fromkeys(n for n in numbers if n in expected))
+    return dict(
+        required=len(expected),
+        missing=[n for n in expected if n not in valid],
+        absent=[n for n in expected if n not in counts],
+        empty=empty,
+        wrong=wrong,
+        duplicates=[n for n in counts if counts[n] > 1],
+        unexpected=[n for n in counts if n not in expected],
+        unordered=seen != [n for n in expected if n in counts],
+        unrecognized=not parts,
+        template_id=signature(expected),
+    )
+
+
+def structural(s):
+    return any(
+        s.get(k)
+        for k in ("wrong", "duplicates", "unexpected", "unordered", "unrecognized")
+    )
+
+
+def missing(expected, answer):
+    return inspect_report(expected, answer)["missing"]
 
 
 def unwrap(text):
@@ -60,22 +119,15 @@ def review(data, raw, answer, cfg, stats, start, ask):
     expected = template(cfg["prompt"])
     if not expected:
         return raw, answer
-    absent = missing(expected, answer)
-    stats.update(required=len(expected), missing=absent)
+    stats.update(inspect_report(expected, answer))
+    absent = stats["missing"]
     if not absent or not cfg.get("repair"):
         return raw, answer
-    # Keep the original text intact. Only insert missing headings into a valid sequence.
-    present = sections(answer)
-    empty = {
-        n
-        for n, t, body in present
-        if not body and expected.get(n, "").casefold() == t.casefold()
-    }
-    if not present or [n for n, _, _ in present] != [
-        n for n in expected if n not in absent or n in empty
-    ]:
-        stats["retry"] = "пропущен (порядок или названия)"
+    if structural(stats):
+        stats["retry"] = "пропущен"
         return raw, answer
+    present, indices = scan(answer, expected)
+    empty = stats["empty"]
     remaining = min(165, cfg.get("budget", 165)) - (time.monotonic() - start) - 5
     if remaining < 5:
         stats["retry"] = "нет времени"
@@ -114,7 +166,7 @@ def review(data, raw, answer, cfg, stats, start, ask):
         if choice["finish_reason"] != "stop" or choice["message"].get("tool_calls"):
             return raw, answer
         _, extra = unwrap(choice["message"]["content"])
-        added = sections(extra)
+        added, _ = scan(extra, expected)
         if [n for n, _, _ in added] != absent or missing(
             {k: expected[k] for k in absent}, extra
         ):
@@ -123,13 +175,6 @@ def review(data, raw, answer, cfg, stats, start, ask):
             n: "## " + n + ". " + t + "\n" + "\n".join(lines) for n, t, lines in added
         }
         lines = answer.splitlines()
-        indices = [
-            i
-            for i, line in enumerate(lines)
-            if HEADER.match(line.replace("\\#", "#").replace("\\.", "."))
-        ]
-        if len(indices) != len(present):
-            return raw, answer
         positions = {n: i for (n, _, _), i in zip(present, indices)}
         pos = len(lines)
         for n in reversed(expected):
@@ -140,7 +185,8 @@ def review(data, raw, answer, cfg, stats, start, ask):
             else:
                 lines.insert(pos, "\n" + chunks[n] + "\n")
         fixed = "\n".join(lines).strip()
-        if missing(expected, fixed):
+        checked = inspect_report(expected, fixed)
+        if checked["missing"] or structural(checked):
             return raw, answer
         if obj is not None:
             obj["analysis"] = fixed
@@ -148,7 +194,7 @@ def review(data, raw, answer, cfg, stats, start, ask):
         else:
             msg["content"] = fixed
         encoded = json.dumps(doc, ensure_ascii=False).encode()
-        stats.update(original=answer, before=absent, missing=[], retry="дополнен")
+        stats.update(checked, original=answer, before=absent, retry="дополнен")
         return encoded, fixed
     except (
         HTTPException,
@@ -170,8 +216,20 @@ def quality(s):
     out = f"{n-len(s['missing'])}/{n}"
     if s.get("before"):
         out = f"{n-len(s['before'])}/{n} → " + out
-    if s["missing"]:
-        out += " · нет № " + ", ".join(s["missing"])
+    if s.get("unrecognized"):
+        return out + " · заголовки не распознаны"
+    for key, label in (
+        ("absent", "нет"),
+        ("empty", "пусто"),
+        ("wrong", "название"),
+        ("duplicates", "повтор"),
+        ("unexpected", "лишние"),
+    ):
+        nums = s.get(key, s["missing"] if key == "absent" else [])
+        if nums:
+            out += " · " + label + " № " + ", ".join(nums)
+    if s.get("unordered"):
+        out += " · нарушен порядок"
     if s.get("retry"):
         out += " · " + s["retry"]
     return out
