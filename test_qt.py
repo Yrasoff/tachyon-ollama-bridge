@@ -109,6 +109,34 @@ class QtTests(unittest.TestCase):
         doc["choices"][0]["finish_reason"] = "length"
         self.assertFalse(b.decode(200, json.dumps(doc))[1])
 
+    def test_audit_cycle(self):
+        w = self.w
+        now = time.time()
+        a = dict(
+            observed=now - 20,
+            scope="s",
+            snapshot=dict(dns_probe_ms=15),
+            answer="a",
+            time=now - 20,
+            profile="p",
+            model="m",
+            total=1,
+        )
+        z = dict(a, observed=now, time=now, snapshot=dict(dns_probe_ms=6), answer="b")
+        w.rows = [a, z]
+        w.show_report(z)
+        w.auditbtn.click()
+        self.assertIn("-9", w.answer.source)
+        w.auditbtn.click()
+        self.assertEqual(w.answer.source, "b")
+        with patch.object(w, "selections", return_value=[z, a]):
+            w.compare()
+            self.assertIn("-9", w.answer.source)
+            self.assertIn("+b", w.answer.source)
+            z["scope"] = "next"
+            w.compare()
+            self.assertNotIn("-9", w.answer.source)
+
     def test_live(self):
         w = self.w
         with (
@@ -195,7 +223,7 @@ class QtTests(unittest.TestCase):
     def test_current_release(self):
         w = self.w
         w.go(7)
-        info = dict(version="0.5.1", notes="### **Test**", sha="a" * 64, pre=True)
+        info = dict(version="0.6.0", notes="### **Test**", sha="a" * 64, pre=True)
         w.update_result(("check", info, None))
         self.assertFalse(w.install_btn.isEnabled())
         self.assertIn("последняя", w.install_btn.text())
@@ -205,7 +233,7 @@ class QtTests(unittest.TestCase):
 
     def test_update_retry(self):
         w = self.w
-        info = dict(version="0.5.2", notes="Test", sha="b" * 64, pre=True)
+        info = dict(version="0.6.1", notes="Test", sha="b" * 64, pre=True)
         with patch.object(w, "tray") as tray:
             for _ in range(2):
                 w.update_result(("check", info, None))
@@ -221,10 +249,10 @@ class QtTests(unittest.TestCase):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.5.2", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.6.1", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.5.2", w.available.text())
+        self.assertIn("0.6.1", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])

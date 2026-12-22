@@ -181,3 +181,129 @@ class ReportTests(unittest.TestCase):
         _, out = self.run_review(SIX.replace("## ", ""))
         self.assertIn(section(7), out)
         self.assertIn("6/7 → 7/7", r.quality(self.stats))
+
+
+class Telemetry(unittest.TestCase):
+    def setUp(self):
+        self.values = dict(
+            healthy=True, wan_healthy=True, dns_healthy=True, core_running=True
+        )
+        self.messages = [
+            dict(
+                role="user",
+                content="Запрос: анализ\n\n"
+                + r.MARKER
+                + "\n"
+                + json.dumps(
+                    dict(
+                        healthy=True,
+                        telemetry=dict(
+                            dns_healthy=True, dns_probe_ms=8, secret="secret"
+                        ),
+                        recent_incidents=[dict(dns_probe_ms=125)],
+                    )
+                ),
+            )
+        ]
+
+    def test_strict_scope(self):
+        self.assertEqual(
+            r.snapshot(self.messages),
+            dict(healthy=True, dns_healthy=True, dns_probe_ms=8),
+        )
+        self.assertFalse(
+            r.snapshot(self.messages + [dict(role="user", content="dns_healthy=false")])
+        )
+        self.assertFalse(
+            r.snapshot(
+                [
+                    dict(
+                        role="user",
+                        content='{"telemetry":{"dns_probe_ms":true,"wan_healthy":"false"}}',
+                    )
+                ]
+            )
+        )
+
+    def test_health(self):
+        tool = dict(
+            role="tool",
+            tool_call_id="x",
+            content=json.dumps(
+                dict(dns=dict(servers=[dict(errors_total=13), dict(errors_total=63)]))
+            ),
+        )
+        self.assertNotIn("dns_upstream_errors", r.snapshot(self.messages + [tool]))
+        assistant = dict(
+            role="assistant",
+            tool_calls=[dict(id="x", function=dict(name="get_core_health"))],
+        )
+        self.assertEqual(
+            r.snapshot(self.messages + [assistant, tool])["dns_upstream_errors"], 76
+        )
+
+    def test_plan(self):
+        raw = response(
+            json.dumps(
+                dict(
+                    analysis="OK",
+                    remediation_plan=[
+                        dict(fix_id="switch_to_doh"),
+                        dict(fix_id="clear_dns_cache"),
+                    ],
+                )
+            )
+        )
+        self.assertEqual(len(r.audit(self.values, "OK", raw)), 2)
+
+    def test_contradictions(self):
+        self.assertEqual(
+            len(
+                r.audit(
+                    dict(self.values, dns_probe_ms=9),
+                    "dns_healthy=false, dns_probe_ms=71. Требуется вмешательство администратора.",
+                    b"{}",
+                )
+            ),
+            3,
+        )
+        self.assertTrue(
+            r.audit(
+                self.values, "DNS-апстримы — 76 ошибок за последние 10 минут", b"{}"
+            )
+        )
+        self.assertTrue(r.audit(self.values, "Измените маршруты", b"{}"))
+
+    def test_negative(self):
+        self.assertFalse(
+            r.audit(
+                self.values,
+                "Вмешательство администратора не требуется. Нестабильность DNS не подтверждена. Не рекомендуется переключаться на DoH.",
+                b"{}",
+            )
+        )
+
+    def test_reset(self):
+        old = dict(observed=2, snapshot=dict(dns_upstream_errors=76, wan_probe_ms=25))
+        new = dict(observed=102, snapshot=dict(dns_upstream_errors=2, wan_probe_ms=8))
+        text = r.evidence(new, old)
+        self.assertIn("Возможен сброс", text)
+        self.assertIn("-17", text)
+        self.assertIn("100 с", text)
+        self.assertNotIn("-74", text)
+
+    def test_privacy(self):
+        with patch.object(storage, "atomic") as save:
+            storage.save_rows(
+                [
+                    dict(
+                        snapshot=self.values,
+                        observed=10,
+                        scope="x",
+                        issues=["x"],
+                        answer="test",
+                    )
+                ],
+                dict(history=True, reports=True),
+            )
+            self.assertEqual(save.call_args.args[1], [dict(answer="test")])

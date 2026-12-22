@@ -221,7 +221,17 @@ class Handler(BaseHTTPRequestHandler):
         start = time.monotonic()
         probe = self.headers.get("X-Bridge-Probe") == "1"
         event = getattr(self.server, "event", lambda *args: None)
+        observed = time.time()
+        values = {}
         if data:
+            if not probe:
+                values = reports.snapshot(data["messages"])
+                if (
+                    values
+                    and self.request_cfg["assist"]
+                    and self.request_cfg["prompt"].strip()
+                ):
+                    data["messages"][0]["content"] += "\n" + reports.GUIDE
             event("begin", start)
         try:
             status, raw = query(self.path, data, 165)
@@ -252,6 +262,15 @@ class Handler(BaseHTTPRequestHandler):
                     lambda req, timeout: query(CHAT, req, timeout),
                 )
                 elapsed = time.monotonic() - start
+            if answer and values:
+                stats.update(
+                    snapshot=values,
+                    observed=observed,
+                    scope=self.server.sid,
+                    issues=reports.audit(values, answer, raw),
+                )
+            if values and extra:
+                extra += len(reports.GUIDE) + 1
             stats.update(
                 time=time.time(),
                 elapsed=elapsed,
@@ -281,6 +300,7 @@ class Handler(BaseHTTPRequestHandler):
                     if stats.get("required")
                     else ""
                 )
+                + (" | " + reports.verdict(stats) if answer and not probe else "")
                 + (f" | {stats['speed']:.1f} ток/с" if stats.get("speed") else ""),
                 True,
             )

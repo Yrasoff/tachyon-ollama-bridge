@@ -275,6 +275,25 @@ class MarkdownView(QTextEdit):
             )
         self.moveCursor(QTextCursor.Start)
 
+    def show_evidence(self, source):
+        self.show_markdown(source)
+        for table in self.document().rootFrame().childFrames():
+            if isinstance(table, QTextTable):
+                fmt = table.format()
+                fmt.setWidth(QTextLength(QTextLength.PercentageLength, 100))
+                fmt.setBorderBrush(QColor("#35434d"))
+                fmt.setCellPadding(7)
+                fmt.setTopMargin(10)
+                fmt.setBottomMargin(10)
+                table.setFormat(fmt)
+                for col in range(table.columns()):
+                    cell = table.cellAt(0, col)
+                    fmt = cell.format()
+                    fmt.setBackground(QColor("#283840"))
+                    cell.setFormat(fmt)
+                break
+        self.moveCursor(QTextCursor.Start)
+
     def setPlainText(self, text):
         self.source = text
         super().setPlainText(text)

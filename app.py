@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.5.1 • Windows"""
+"""Tachyon Ollama Bridge 0.6.0 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -228,7 +228,8 @@ class Panel(QMainWindow, UpdatePanel):
         v.addWidget(self.caption)
         self.diffbtn = btn("Сравнить с исходным", self.retry_diff)
         self.diffbtn.hide()
-        v.addWidget(self.diffbtn)
+        self.auditbtn = btn("Сверка с Tachyon", self.view_audit, True)
+        v.addLayout(row(self.auditbtn, self.diffbtn, None))
         self.answer = MarkdownView()
         self.answer.setReadOnly(True)
         self.answer.setMinimumHeight(230)
@@ -244,7 +245,7 @@ class Panel(QMainWindow, UpdatePanel):
             )
         )
         note = label(
-            "Здесь появится ответ модели после запуска AI Doctor в Tachyon. Кнопка проверки делает два локальных теста.",
+            "Для снимка запустите AI Doctor в Tachyon. Сверка доступна в памяти до выхода. Кнопка «Проверить модель» выполняет только тест связи и вызов инструмента.",
             "sub",
         )
         note.setWordWrap(True)
@@ -607,7 +608,43 @@ class Panel(QMainWindow, UpdatePanel):
     def warn(self, s):
         QMessageBox.warning(self, "Tachyon Bridge", s)
 
+    def view_audit(self):
+        r = self.selected
+        if not r:
+            return
+        if self.auditbtn.text() == "К отчёту ИИ":
+            self.show_report(r)
+            return
+        before = (
+            max(
+                (
+                    v
+                    for v in self.rows
+                    if v.get("snapshot")
+                    and v.get("scope") == r.get("scope")
+                    and v["observed"] < r["observed"]
+                ),
+                key=lambda v: v["observed"],
+                default=None,
+            )
+            if r.get("snapshot")
+            else None
+        )
+        self.follow = r is self.latest
+        self.diffbtn.hide()
+        self.auditbtn.setText("К отчёту ИИ")
+        self.caption.setText(
+            "Сверка Bridge   /   "
+            + ((clock(before["observed"]) + " → ") if before else "")
+            + clock(r.get("observed", r["time"]))
+        )
+        self.answer.show_evidence(reports.evidence(r, before))
+
     def show_report(self, r):
+        self.auditbtn.setVisible(bool(r))
+        self.auditbtn.setText(
+            "Сверка · " + reports.verdict(r) if r else "Сверка с Tachyon"
+        )
         self.diffbtn.setVisible(bool(r and r.get("original")))
         self.diffbtn.setText("Сравнить с исходным")
         self.selected = r
@@ -627,6 +664,7 @@ class Panel(QMainWindow, UpdatePanel):
             self.show_report(r)
             return
         self.follow = False
+        self.auditbtn.hide()
         self.diffbtn.setText("Вернуться к отчёту")
         self.answer.setPlainText(
             "\n".join(
@@ -710,7 +748,23 @@ class Panel(QMainWindow, UpdatePanel):
             clock(b2["time"]),
             lineterm="",
         )
-        self.answer.setPlainText("\n".join(diff) or "Тексты совпадают")
+        text = "\n".join(diff) or "Тексты совпадают"
+        self.auditbtn.hide()
+        if a.get("snapshot") and b2.get("snapshot"):
+            first, last = sorted(sel, key=lambda x: x["observed"])
+            if first["scope"] == last["scope"]:
+                text = (
+                    reports.evidence(last, first)
+                    + "\n\n## Различия в отчётах\n\n"
+                    + "\n".join("    " + l for l in text.splitlines())
+                )
+                self.answer.show_evidence(text)
+            else:
+                self.answer.setPlainText(
+                    "Разные сеансы Bridge. Сравниваются только тексты.\n\n" + text
+                )
+        else:
+            self.answer.setPlainText(text)
         self.diffbtn.hide()
         self.follow = False
         self.caption.setText("Сравнение   /   − предыдущий текст     + новый текст")
@@ -1024,7 +1078,15 @@ class Panel(QMainWindow, UpdatePanel):
                     {
                         key: v
                         for key, v in r.items()
-                        if key not in ("answer", "original")
+                        if key
+                        not in (
+                            "answer",
+                            "original",
+                            "snapshot",
+                            "observed",
+                            "scope",
+                            "issues",
+                        )
                     }
                 )
                 self.rows.append(r)

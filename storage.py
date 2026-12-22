@@ -67,6 +67,8 @@ def save_rows(rows, c):
     count = 0
     for row in reversed(rows[-300:]):
         item = row.copy()
+        for key in ("snapshot", "scope", "observed", "issues"):
+            item.pop(key, None)
         if (
             item.get("answer")
             and c.get("reports", False)

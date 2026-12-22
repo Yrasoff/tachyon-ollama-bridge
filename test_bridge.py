@@ -75,6 +75,38 @@ class Tests(unittest.TestCase):
         self.assertIn("контекст", self.logs[-1])
         self.assertNotIn("SECRET", str(self.logs))
 
+    def test_telemetry_transport(self):
+        events = []
+        self.s.event = lambda k, v: events.append((k, v))
+        self.data["messages"].append(
+            dict(
+                role="user",
+                content=b.reports.MARKER
+                + "\n"
+                + json.dumps(
+                    dict(
+                        healthy=True,
+                        telemetry=dict(
+                            dns_healthy=True, dns_probe_ms=8, token="PRIVATE"
+                        ),
+                    )
+                ),
+            )
+        )
+        for enabled in (False, True):
+            self.s.cfg.update(assist=enabled)
+            status, raw = b.query(b.CHAT, self.data, port=b.PORT)
+            self.assertEqual(status, 200)
+            self.assertEqual(b.decode(status, raw)[1], "OK")
+            self.assertEqual(
+                b.reports.GUIDE in self.mock.payload["messages"][0]["content"], enabled
+            )
+            self.assertEqual(
+                events[-1][1][1]["snapshot"],
+                dict(healthy=True, dns_healthy=True, dns_probe_ms=8),
+            )
+            self.assertNotIn("PRIVATE", str(events) + str(self.logs))
+
     def test_rules(self):
         self.s.cfg.update(assist=True, prompt="Проверка")
         b.query(b.CHAT, self.data, port=b.PORT)
