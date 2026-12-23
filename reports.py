@@ -512,6 +512,32 @@ def snapshot(messages):
     return {}
 
 
+def action_requested(clause, pattern):
+    if not re.search(pattern, clause):
+        return False
+    if re.search(
+        r"\bне (?:выполня\w*|использ\w*|применя\w*|нуж\w*|следует|рекоменду\w*|треб\w*|очищ\w*|переключ\w*|меня\w*|надо|стоит|очистить|переключить|предлага\w*)|без изменени|нет необходимости",
+        clause,
+    ):
+        return False
+    if re.search(
+        r"\b(?:рекоменду\w*|предлага\w*|выполните|очистите|переключитесь|следует|нужно|измените|необходимо|запустите)\b",
+        clause,
+    ):
+        return True
+    return not re.search(
+        r"\b(?:истори\w*|ранее|прошл\w*|вчера|выполнен\w*|был\w*|журнал\w*|запис\w*|зафиксирован\w*|после|гипотез\w*|возможно)\b",
+        clause,
+    )
+
+
+def clauses(text):
+    return re.split(
+        r"[.!?;\n]+|,\s*(?=(?:но|а|затем|сейчас|рекоменду\w*|выполните|очистите|переключитесь)\b)",
+        text,
+    )
+
+
 def audit(values, answer, raw):
     """Review claims locally, without changing the model response or executing actions."""
     issues = []
@@ -527,28 +553,29 @@ def audit(values, answer, raw):
     except (ValueError, TypeError, LookupError, AttributeError, RecursionError):
         pass
     text = answer.casefold().replace("ё", "е").replace("*", "").replace("`", "")
+
+    from bisect import bisect_right
+
+    headings = list(re.finditer(r"(?m)^[ \t]*#{1,6}\s*(\d{1,3})[.)]\s+", text))
+    offsets = [h.start() for h in headings]
+
+    def where(pos):
+        n = bisect_right(offsets, pos)
+        return f" · § {headings[n-1][1]}" if n else ""
+
+    claims = {}
+
+    def claim(key, value, pos):
+        claims.setdefault(key, {}).setdefault(value, where(pos))
+
     for k in FLAGS:
-        if k not in values:
-            continue
-        opposite = "false" if values[k] else "true"
-        if re.search(r"\b" + k + r"""["']?\s*[:=]\s*""" + opposite + r"\b", text):
-            issues.append(
-                "В тексте "
-                + k
-                + "="
-                + opposite
-                + ", в снимке "
-                + str(values[k]).lower()
-                + "."
-            )
+        for m in re.finditer(r"\b" + k + r"""["']?\s*[:=]\s*(true|false)\b""", text):
+            claim(k, m[1] == "true", m.start())
     for k in NUMBERS:
-        if k not in values:
-            continue
-        matched = re.findall(r"\b" + k + r"\s*[:=]\s*(\d{1,20})(?![\d.,]\d)", text)
-        if any(int(v) != values[k] for v in matched):
-            issues.append(
-                f"Сверьте {k} с текущим значением {values[k]}. В тексте указано другое число."
-            )
+        for m in re.finditer(
+            r"\b" + k + r"""["']?\s*[:=]\s*(\d{1,20})(?!\d|[.,]\d)""", text
+        ):
+            claim(k, int(m[1]), m.start())
     if any(values.get(k) is False for k in CHECKS) and re.search(
         r"все (?:\d+ )?(?:подсистемы?|компоненты|узлы) .{0,30}(?:штатно|в норме|исправны)",
         text,
@@ -579,6 +606,7 @@ def audit(values, answer, raw):
         text.replace("не требуется вмешательство администратора", ""),
     ):
         issues.append("Общий статус штатный. Уточните основание для вмешательства.")
+    parts = clauses(text)
     for title, ids, pattern in [
         (
             "Смена DNS",
@@ -588,22 +616,15 @@ def audit(values, answer, raw):
         (
             "Очистка DNS",
             ("flush_core_dns", "clear_dns_cache"),
-            r"flush_core_dns|clear_dns_cache|очи(?:стить|стка|стите) (?:dns[- ]?)?к[еэ]ш",
+            r"flush_core_dns|clear_dns_cache|очи(?:стить|стк[ауи]|стите) (?:dns[- ]?)?к[еэ]ш",
         ),
         (
             "Изменение маршрутов",
             ("fix_routes", "reset_routes"),
-            r"измен\w+ маршрут|ip route (?:add|del|replace|flush)",
+            r"fix_routes|reset_routes|измен\w+ маршрут|ip route (?:add|del|replace|flush)",
         ),
     ]:
-        mentioned = any(
-            re.search(pattern, line)
-            and not re.search(
-                r"\bне (?:выполня\w*|использ\w*|применя\w*|нуж\w*|следует|рекоменду\w*|треб\w*|очищ\w*|переключ\w*|меня\w*)|без изменени",
-                line,
-            )
-            for line in text.splitlines()
-        )
+        mentioned = any(action_requested(part, pattern) for part in parts)
         if mentioned or any(i in ids for i in action_ids):
             issues.append(
                 title
@@ -615,7 +636,7 @@ def audit(values, answer, raw):
             ("core_fd_open", "core_fd_limit"),
         ),
         (
-            r"\bfakeip(?: v4)?\s*[:=]?\s*(\d{1,15})\s*/\s*(\d{1,15})",
+            r"\bfakeip(?: v4)?(?:\s*:\s*\d+\s*(?:мс|ms)(?:\s+задержка)?[, ]+(?:использован[оы]? |занято )?(?=\d+\s*/))?\s*[:=]?\s*(\d{1,15})\s*/\s*(\d{1,15})",
             ("fakeip_v4_used", "fakeip_v4_cap"),
         ),
         (
@@ -626,32 +647,75 @@ def audit(values, answer, raw):
     ]:
         for match in re.finditer(pattern, text):
             for key, token in zip(keys, match.groups()):
-                if key in values and int(token) != values[key]:
-                    issues.append(
-                        f"Сверьте {key} — в отчёте {token}, в снимке {values[key]}."
-                    )
-            break
-    rss = re.search(
+
+                claim(key, int(token), match.start())
+    for k, entries in claims.items():
+        if len(entries) > 1:
+            examples = ", ".join(
+                str(v).lower() + loc for v, loc in list(entries.items())[:4]
+            )
+            issues.append(
+                f"Сверьте {k} — в отчёте разные значения ({examples})"
+                + (f", в снимке {str(values[k]).lower()}." if k in values else ".")
+            )
+        elif k in values and values[k] not in entries:
+            v, loc = next(iter(entries.items()))
+            if k in FLAGS:
+                issues.append(
+                    f"В тексте {k}={str(v).lower()}{loc}, в снимке {str(values[k]).lower()}."
+                )
+            else:
+                issues.append(f"Сверьте {k} — в отчёте {v}{loc}, в снимке {values[k]}.")
+    ranges = []
+    for rss in re.finditer(
         r"\brss\s*[:=]?\s*[~≈]?\s*(\d{1,9}(?:[.,]\d{1,5})?)\s*(миб|mib|мб|mb)\b", text
-    )
-    if rss and "core_rss_bytes" in values:
+    ):
         token = rss[1].replace(",", ".")
-        tolerance = 0.5 * 10 ** (-len(token.partition(".")[2]))
+        tolerance = 0.5 * 10 ** (-len(token.partition(".")[2])) + 1e-8
         units = [1048576] if rss[2] in ("миб", "mib") else [1000000, 1048576]
-        if all(
-            abs(float(token) - values["core_rss_bytes"] / u) > tolerance + 1e-8
-            for u in units
+        ranges.append(
+            (
+                (float(token) - tolerance) * min(units),
+                (float(token) + tolerance) * max(units),
+                where(rss.start()),
+            )
+        )
+        if "core_rss_bytes" in values and all(
+            abs(float(token) - values["core_rss_bytes"] / u) > tolerance for u in units
+        ):
+            if not any(i.startswith("Сверьте core_rss_bytes") for i in issues):
+                issues.append(
+                    "Сверьте RSS"
+                    + where(rss.start())
+                    + " — в снимке "
+                    + format_value(values, "core_rss_bytes")
+                    + "."
+                )
+            break
+    else:
+        if ranges and max(x[0] for x in ranges) > min(x[1] for x in ranges):
+            issues.append(
+                "Сверьте RSS — в отчёте разные значения"
+                + "".join(dict.fromkeys(x[2] for x in ranges))
+                + "."
+            )
+    for sentence in re.finditer(r"[^.!?\n]+", text):
+        phrase = sentence[0]
+        if (
+            re.search(
+                r"высок\w+ (?:уверенност|вероятност)|уверенность\s*[:—-]\s*высок",
+                phrase,
+            )
+            and re.search(r"провайдер|фильтрац|блокировк", phrase)
+            and not re.search(
+                r"не подтвержден|нет доказательств|не установлен|исключен", phrase
+            )
         ):
             issues.append(
-                "Сверьте RSS — в снимке " + format_value(values, "core_rss_bytes") + "."
+                "Таймаут сам по себе не подтверждает блокировку или сбой у провайдера."
+                + where(sentence.start())
             )
-    if re.search(
-        r"высок\w+ уверенност.{0,110}(?:провайдер|фильтрац|блокировк)|(?:провайдер|фильтрац|блокировк).{0,110}высок\w+ уверенност",
-        text,
-    ):
-        issues.append(
-            "Таймаут сам по себе не подтверждает блокировку или сбой у провайдера."
-        )
+            break
     if "dns_upstream_errors" not in values and re.search(
         r"\d+ ошиб\w* (?:dns|апстрим)|dns_upstream_errors\s*[:=]", text
     ):

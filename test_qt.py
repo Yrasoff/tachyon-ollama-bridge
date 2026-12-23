@@ -12,6 +12,43 @@ from PySide6.QtGui import QKeyEvent
 
 
 class QtTests(unittest.TestCase):
+    def test_summary62(self):
+        w = self.w
+        s = {k: True for k in app.reports.CHECKS}
+        s.update({k: 47 for k in app.reports.NUMBERS})
+        s["core_fd_limit"] = 65535
+        r = dict(
+            snapshot=s,
+            scope="example",
+            time=time.time(),
+            observed=time.time(),
+            answer="## 7. Итоговое заключение\n\nПроверено\n\n*Источник · Bridge*",
+            issues=app.reports.audit(s, "FD 49/65535", b"{}"),
+            model="Qwen",
+            profile="P",
+            total=1234,
+        )
+        w.rows = [
+            dict(r, observed=r["observed"] - 507, snapshot=dict(s, wan_probe_ms=42)),
+            r,
+        ]
+        w.go(1)
+        w.show_report(r)
+        w.view_audit()
+        for width in (1055, 1600):
+            w.resize(width, 740)
+            self.a.processEvents()
+            self.a.processEvents()
+            self.assertTrue(w.summary.isVisible())
+            self.assertEqual(
+                [x.text() for x in w.badges], ["Штатное", "1", "0", "8 мин 27 с"]
+            )
+            self.assertEqual(w.answer.verticalScrollBar().value(), 0)
+            self.assertEqual(w.answer.horizontalScrollBar().maximum(), 0)
+        w.view_audit()
+        self.assertTrue(w.summary.isHidden())
+        self.assertEqual(w.answer.source, r["answer"])
+
     @classmethod
     def setUpClass(cls):
         cls.a = QApplication.instance() or QApplication([])
@@ -240,7 +277,7 @@ class QtTests(unittest.TestCase):
     def test_current_release(self):
         w = self.w
         w.go(7)
-        info = dict(version="0.6.1", notes="### **Test**", sha="a" * 64, pre=True)
+        info = dict(version="0.6.2", notes="### **Test**", sha="a" * 64, pre=True)
         w.update_result(("check", info, None))
         self.assertFalse(w.install_btn.isEnabled())
         self.assertIn("последняя", w.install_btn.text())
@@ -250,7 +287,7 @@ class QtTests(unittest.TestCase):
 
     def test_update_retry(self):
         w = self.w
-        info = dict(version="0.6.2", notes="Test", sha="b" * 64, pre=True)
+        info = dict(version="0.6.3", notes="Test", sha="b" * 64, pre=True)
         with patch.object(w, "tray") as tray:
             for _ in range(2):
                 w.update_result(("check", info, None))
@@ -266,10 +303,10 @@ class QtTests(unittest.TestCase):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.6.2", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.6.3", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.6.2", w.available.text())
+        self.assertIn("0.6.3", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])

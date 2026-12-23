@@ -256,6 +256,15 @@ class MarkdownView(QTextEdit):
         super().__init__()
         self.setReadOnly(True)
         self.source = ""
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.reset_scroll = QTimer(self)
+        self.reset_scroll.setSingleShot(True)
+        self.reset_scroll.timeout.connect(self.scroll_top)
+
+    def scroll_top(self):
+        self.verticalScrollBar().setValue(0)
+        self.horizontalScrollBar().setValue(0)
 
     def loadResource(self, kind, url):
         return QByteArray()
@@ -273,14 +282,34 @@ class MarkdownView(QTextEdit):
             self.document().setMarkdown(
                 source, features.MarkdownDialectGitHub | features.MarkdownNoHTML
             )
+        block = self.document().begin()
+        while block.isValid():
+            if re.match(
+                r"^(?:#+\s*)?7[.)]\s*Итоговое заключение|^Источник · (?:Bridge|ИИ)",
+                block.text(),
+                re.I,
+            ):
+                cursor = QTextCursor(block)
+                cursor.select(QTextCursor.BlockUnderCursor)
+                fmt = QTextCharFormat()
+                fmt.setForeground(QColor(LIME))
+                fmt.setFontWeight(QFont.Bold)
+                cursor.mergeCharFormat(fmt)
+            block = block.next()
         self.moveCursor(QTextCursor.Start)
+        self.reset_scroll.start(0)
 
     def show_evidence(self, source):
         self.show_markdown(source)
         for table in self.document().rootFrame().childFrames():
             if isinstance(table, QTextTable):
                 fmt = table.format()
-                fmt.setWidth(QTextLength(QTextLength.PercentageLength, 100))
+                fmt.setWidth(QTextLength(QTextLength.PercentageLength, 98))
+                widths = {2: [55, 45], 4: [34, 23, 23, 20]}.get(table.columns())
+                if widths:
+                    fmt.setColumnWidthConstraints(
+                        [QTextLength(QTextLength.PercentageLength, n) for n in widths]
+                    )
                 fmt.setBorderBrush(QColor("#35434d"))
                 fmt.setCellPadding(7)
                 fmt.setTopMargin(10)
@@ -303,7 +332,17 @@ class MarkdownView(QTextEdit):
                         elif value in ("Возможен сброс", "Изменился"):
                             color = "#544125"
                         elif j == 3 and value.startswith(("+", "-")):
-                            color = "#223d53"
+                            key = (
+                                table.cellAt(i, 0).firstCursorPosition().block().text()
+                            )
+                            alert = key.startswith(
+                                ("Ошибки DNS", "Вытеснения", "Аномалии")
+                            )
+                            color = (
+                                "#544125"
+                                if alert and value.startswith("+")
+                                else "#223d53"
+                            )
                         if color:
                             fmt = cell.format()
                             fmt.setBackground(QColor(color))
@@ -313,3 +352,4 @@ class MarkdownView(QTextEdit):
     def setPlainText(self, text):
         self.source = text
         super().setPlainText(text)
+        self.reset_scroll.start(0)

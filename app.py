@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.6.1 • Windows"""
+"""Tachyon Ollama Bridge 0.6.2 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -70,7 +70,7 @@ class Panel(QMainWindow, UpdatePanel):
         layout.setSpacing(0)
         rail = QFrame()
         rail.setObjectName("rail")
-        rail.setFixedWidth(202)
+        rail.setFixedWidth(218)
         layout.addWidget(rail)
         nav = QVBoxLayout(rail)
         nav.setContentsMargins(15, 25, 15, 20)
@@ -89,8 +89,8 @@ class Panel(QMainWindow, UpdatePanel):
             "Статистика",
             "Журнал",
             "История",
-            "Инструкция ИИ",
-            "Настройки",
+            "Настройки ИИ",
+            "Настройки Bridge",
             "Обновления",
         ]
         for i, n in enumerate(self.names):
@@ -230,6 +230,21 @@ class Panel(QMainWindow, UpdatePanel):
         self.diffbtn.hide()
         self.auditbtn = btn("Сверка с Tachyon", self.view_audit, True)
         v.addLayout(row(self.auditbtn, self.diffbtn, None))
+        self.summary = QWidget()
+        grid = QHBoxLayout(self.summary)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self.badges = []
+        for title in ("Состояние системы", "Расхождения", "Предупреждения", "Интервал"):
+            card = QFrame()
+            card.setObjectName("card")
+            stack = QVBoxLayout(card)
+            stack.addWidget(label(title, "sub"))
+            value = label("—", "value")
+            self.badges.append(value)
+            stack.addWidget(value)
+            grid.addWidget(card, 1)
+        v.addWidget(self.summary)
+        self.summary.hide()
         self.answer = MarkdownView()
         self.answer.setReadOnly(True)
         self.answer.setMinimumHeight(230)
@@ -471,7 +486,7 @@ class Panel(QMainWindow, UpdatePanel):
         v.addLayout(
             row(
                 label(
-                    "Изменения профиля применяются на вкладке «Инструкция ИИ».", "sub"
+                    "Изменения профиля применяются на вкладке «Настройки ИИ».", "sub"
                 ),
                 None,
                 btn("Сохранить настройки", self.apply, True),
@@ -641,6 +656,36 @@ class Panel(QMainWindow, UpdatePanel):
     def warn(self, s):
         QMessageBox.warning(self, "Tachyon Bridge", s)
 
+    def show_summary(self, r, before):
+        s = r.get("snapshot", {})
+        self.summary.setVisible(bool(s))
+        flags = [s.get(k) for k in reports.CHECKS]
+        state, color = (
+            ("Есть сбой", RED)
+            if False in flags
+            else (("Штатное", AQUA) if all(flags) else ("Мало данных", MUTED))
+        )
+        issues = r.get("issues", [])
+        mismatch = sum(
+            reports.category(i) in ("Противоречие", "Расхождение") for i in issues
+        )
+        warnings = len(issues) - mismatch
+        interval = "—"
+        if before:
+            minutes, seconds = divmod(round(r["observed"] - before["observed"]), 60)
+            interval = f"{minutes} мин {seconds:02d} с"
+        for badge, (value, tint) in zip(
+            self.badges,
+            [
+                (state, color),
+                (str(mismatch), RED if mismatch else AQUA),
+                (str(warnings), "#ffd180" if warnings else AQUA),
+                (interval, MUTED),
+            ],
+        ):
+            badge.setText(value)
+            badge.setStyleSheet("color:" + tint + ";font-size:17px;font-weight:600")
+
     def view_audit(self):
         r = self.selected
         if not r:
@@ -671,9 +716,11 @@ class Panel(QMainWindow, UpdatePanel):
             + ((clock(before["observed"]) + " → ") if before else "")
             + clock(r.get("observed", r["time"]))
         )
+        self.show_summary(r, before)
         self.answer.show_evidence(reports.evidence(r, before, self.rows))
 
     def show_report(self, r):
+        self.summary.hide()
         self.auditbtn.setVisible(bool(r))
         self.auditbtn.setText(
             "Сверка · " + reports.verdict(r) if r else "Сверка с Tachyon"
@@ -783,6 +830,7 @@ class Panel(QMainWindow, UpdatePanel):
         )
         text = "\n".join(diff) or "Тексты совпадают"
         self.auditbtn.hide()
+        self.summary.hide()
         if a.get("snapshot") and b2.get("snapshot"):
             first, last = sorted(sel, key=lambda x: x["observed"])
             if first["scope"] == last["scope"]:
@@ -791,6 +839,7 @@ class Panel(QMainWindow, UpdatePanel):
                     + "\n\n## Различия в отчётах\n\n"
                     + "\n".join("    " + l for l in text.splitlines())
                 )
+                self.show_summary(last, first)
                 self.answer.show_evidence(text)
             else:
                 self.answer.setPlainText(

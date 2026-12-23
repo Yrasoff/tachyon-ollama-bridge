@@ -453,3 +453,51 @@ class HybridTests(unittest.TestCase):
         self.assertNotIn("84", r.evidence(new, None, [dict(old, scope="x")]))
         new["snapshot"]["dns_upstream_errors"] = 86
         self.assertIn("Прирост ошибок DNS за интервал +2", r.evidence(new, old))
+
+
+class Audit62(unittest.TestCase):
+    def test_history(self):
+        text = "## 3. Предупреждения\nИстория инцидентов содержит записи о прошлых сбросах DNS-кэша (flush_core_dns, clear_dns_cache), но текущее состояние системы стабильно.\n## 4. Состояние компонентов\nFD 49/65535"
+        issues = r.audit(dict(core_fd_open=47), text, b"{}")
+        self.assertEqual(len(issues), 1)
+        self.assertIn("49 · § 4", issues[0])
+
+    def test_multiple(self):
+        text = "## 1. Обзор\nFD 50/65535, WAN 19 мс, DNS 7 мс, FakeIP 243/32768, RSS 20 МиБ\n## 4. Ресурсы\nFD 53/65535, WAN 40 мс, DNS 9 мс, FakeIP 240/32768, RSS 40 МиБ"
+        issues = r.audit(dict(core_fd_open=50, core_rss_bytes=20971520), text, b"{}")
+        self.assertEqual(len(issues), 5)
+        self.assertTrue(all("§ 4" in i for i in issues))
+        self.assertEqual(
+            len(r.audit({}, "core_fd_open=50. FD 53/65535. FD 53/65535", b"{}")), 1
+        )
+
+    def test_mixed(self):
+        for line in [
+            "Ранее выполнен clear_dns_cache, но сейчас рекомендуется flush_core_dns",
+            "Не требуется переключение на DoH. Очистите DNS-кэш",
+            "История очистки DNS-кэша. Рекомендуется очистить кэш. Очистите кэш",
+        ]:
+            self.assertEqual(len(r.audit({}, line, b"{}")), 1)
+        self.assertFalse(
+            r.audit(
+                {},
+                "Не следует выполнять clear_dns_cache. Ранее выполнен flush_core_dns.",
+                b"{}",
+            )
+        )
+
+    def test_confidence(self):
+        self.assertTrue(
+            r.audit(
+                {},
+                "Высокая уверенность: " + "таймауты " * 20 + "связаны с провайдером",
+                b"{}",
+            )
+        )
+        self.assertFalse(
+            r.audit(
+                {},
+                "Высокая уверенность в работе ядра. Сбой у провайдера не подтвержден.",
+                b"{}",
+            )
+        )
