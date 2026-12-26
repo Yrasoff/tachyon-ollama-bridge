@@ -17,6 +17,11 @@ class QtTests(unittest.TestCase):
         s = {k: True for k in app.reports.CHECKS}
         s.update({k: 47 for k in app.reports.NUMBERS})
         s["core_fd_limit"] = 65535
+        s["nodes"] = {
+            "direct": {
+                "telemetry": dict(dial_ok=0, dial_fail=2249, error="connect_timeout")
+            }
+        }
         r = dict(
             snapshot=s,
             scope="example",
@@ -41,7 +46,7 @@ class QtTests(unittest.TestCase):
             self.a.processEvents()
             self.assertTrue(w.summary.isVisible())
             self.assertEqual(
-                [x.text() for x in w.badges], ["Штатное", "1", "0", "8 мин 27 с"]
+                [x.text() for x in w.badges], ["Есть аномалии", "1", "0", "8 мин 27 с"]
             )
             self.assertEqual(w.answer.verticalScrollBar().value(), 0)
             self.assertEqual(w.answer.horizontalScrollBar().maximum(), 0)
@@ -202,6 +207,43 @@ class QtTests(unittest.TestCase):
             w.stop()
             mock.shutdown()
 
+    def test_tools65(self):
+        w = self.w
+        self.assertEqual(w.tool_mode.currentData(), "explicit")
+        w.tool_mode.setCurrentIndex(w.tool_mode.findData("off"))
+        w.tool_limit.setValue(2)
+        w.tool_verify.setChecked(False)
+        w.flight_guard.setChecked(False)
+        w.apply_profile()
+        cfg = storage.load()
+        self.assertEqual(
+            (
+                cfg["tool_mode"],
+                cfg["tool_limit"],
+                cfg["tool_verify"],
+                cfg["flight_guard"],
+            ),
+            ("off", 2, False, False),
+        )
+        w.session = [
+            dict(
+                service=True,
+                time=0,
+                code=200,
+                elapsed=0.1,
+                inp=None,
+                out=None,
+                total=None,
+                size=12,
+                extra=0,
+                calls=["get_core_health"],
+            )
+        ]
+        w.refresh()
+        self.assertIn("Ollama · 0", w.aggregate.text())
+        self.assertIn("Bridge · 1", w.aggregate.text())
+        self.assertIn("Bridge", w.table.item(0, 8).text())
+
     def test_review_options(self):
         w = self.w
         self.assertEqual(w.mode.currentText(), "Гибридный")
@@ -218,6 +260,21 @@ class QtTests(unittest.TestCase):
         self.assertFalse(cfg["send_facts"])
         storage.SET.unlink()
         self.assertTrue(storage.load()["repair"])
+
+    def test_original_conclusion(self):
+        row = dict(
+            original="## 7. Итоговое заключение\nСрочно",
+            answer="## 7. Итоговое заключение\nПроверить",
+            time=time.time(),
+            model="M",
+            profile="P",
+            total=5,
+        )
+        self.w.show_report(row)
+        self.w.retry_diff()
+        self.assertIn(
+            "Исходное заключение ИИ до проверки\n\nСрочно", self.w.answer.toPlainText()
+        )
 
     def test_versions(self):
         w = self.w
@@ -277,7 +334,7 @@ class QtTests(unittest.TestCase):
     def test_current_release(self):
         w = self.w
         w.go(7)
-        info = dict(version="0.6.2", notes="### **Test**", sha="a" * 64, pre=True)
+        info = dict(version="0.6.5", notes="### **Test**", sha="a" * 64, pre=True)
         w.update_result(("check", info, None))
         self.assertFalse(w.install_btn.isEnabled())
         self.assertIn("последняя", w.install_btn.text())
@@ -287,7 +344,7 @@ class QtTests(unittest.TestCase):
 
     def test_update_retry(self):
         w = self.w
-        info = dict(version="0.6.3", notes="Test", sha="b" * 64, pre=True)
+        info = dict(version="0.6.6", notes="Test", sha="b" * 64, pre=True)
         with patch.object(w, "tray") as tray:
             for _ in range(2):
                 w.update_result(("check", info, None))
@@ -303,10 +360,10 @@ class QtTests(unittest.TestCase):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.6.3", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.6.6", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.6.3", w.available.text())
+        self.assertIn("0.6.6", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])

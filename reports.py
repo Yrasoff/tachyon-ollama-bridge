@@ -395,6 +395,7 @@ def quality(s):
 # Only allow-listed scalar values leave the request handler.
 MARKER = "Текущий обезличенный диагностический контекст:"
 GUIDE = (
+    "Пиши по-русски. Не приписывай все ошибки узла одному хосту. Таймаут не доказывает неисправность пула. "
     "Разделяй текущие пробы и историю. Не выводи период, процент или причину из числа ошибок без соответствующих данных. "
     "При успешных пробах и одних исторических ошибках предложи повторное измерение, без смены DNS, очистки кэша и изменения маршрутов. "
     "Не считай suppressed доказательством отказа. Если причина не установлена, прямо скажи об этом."
@@ -425,7 +426,7 @@ CHECKS = ("healthy", "dns_healthy", "wan_healthy", "core_running")
 COUNTERS = {"dns_upstream_errors", "fakeip_evictions", "udp_nat_evictions"}
 
 
-def health_errors(messages):
+def health_errors(messages, fd=None):
     ids = set()
     last = None
     for m in messages:
@@ -434,6 +435,8 @@ def health_errors(messages):
         if m.get("role") == "user":
             ids.clear()
             last = None
+            if fd is not None:
+                fd.clear()
         calls = m.get("tool_calls")
         if m.get("role") == "assistant" and isinstance(calls, list):
             for call in calls:
@@ -451,7 +454,16 @@ def health_errors(messages):
         ):
             continue
         try:
-            servers = json.loads(m["content"])["dns"]["servers"]
+            data = json.loads(m["content"])
+            if (
+                fd is not None
+                and isinstance(data, dict)
+                and isinstance(data.get("fds"), dict)
+            ):
+                n = data["fds"].get("open")
+                if type(n) is int and 0 <= n < 2**64:
+                    fd["get_core_health"] = n
+            servers = data["dns"]["servers"]
             if (
                 isinstance(servers, list)
                 and servers
@@ -491,7 +503,8 @@ def snapshot(messages):
         if type(root.get("healthy")) is bool:
             result["healthy"] = root["healthy"]
         errors = set()
-        total = health_errors(messages)
+        fd = {}
+        total = health_errors(messages, fd)
         if valid(total):
             errors.add(total)
         for source in [root, t]:
@@ -504,6 +517,21 @@ def snapshot(messages):
                     ev = f.get("evidence")
                     if isinstance(ev, dict) and valid(ev.get("dns_upstream_errors")):
                         errors.add(ev["dns_upstream_errors"])
+        if valid(t.get("core_pid")) and t["core_pid"]:
+            result["core_pid"] = t["core_pid"]
+        nodes = collect_nodes(t, findings)
+        if nodes:
+            result["nodes"] = nodes
+        if isinstance(findings, list):
+            for f in findings:
+                if isinstance(f, dict) and f.get("id") == "fd_exhaustion":
+                    ev = f.get("evidence")
+                    if isinstance(ev, dict) and valid(ev.get("open")):
+                        fd["findings"] = ev["open"]
+        if fd:
+            if "core_fd_open" in result:
+                fd["telemetry"] = result["core_fd_open"]
+            result["fd_sources"] = fd
         if len(errors) == 1:
             result["dns_upstream_errors"] = errors.pop()
         elif errors:
@@ -650,6 +678,9 @@ def audit(values, answer, raw):
 
                 claim(key, int(token), match.start())
     for k, entries in claims.items():
+        if k == "core_fd_open" and values.get("fd_sources"):
+            if set(entries) <= set(values["fd_sources"].values()):
+                continue
         if len(entries) > 1:
             examples = ", ".join(
                 str(v).lower() + loc for v, loc in list(entries.items())[:4]
@@ -720,7 +751,8 @@ def audit(values, answer, raw):
         r"\d+ ошиб\w* (?:dns|апстрим)|dns_upstream_errors\s*[:=]", text
     ):
         issues.append("Нет данных для проверки числа ошибок DNS.")
-    return issues
+    issues.extend(review_nodes(values, text, action_ids, where))
+    return list(dict.fromkeys(issues))
 
 
 def verdict(row):
@@ -781,7 +813,13 @@ def category(msg):
         return "Противоречие"
     if msg.startswith("Сверьте"):
         return "Расхождение"
-    if msg.startswith(("Смена DNS", "Очистка DNS", "Изменение маршрутов")):
+    if msg.startswith("Инструмент "):
+        return "Контроль запроса"
+    if msg.startswith("Проверьте язык"):
+        return "Язык отчёта"
+    if msg.startswith(
+        ("Сброс пула", "Смена DNS", "Очистка DNS", "Изменение маршрутов")
+    ):
         return "Проверка действия"
     if msg.startswith("Нет данных"):
         return "Нет данных"
@@ -804,6 +842,24 @@ def evidence(row, before=None, history=()):
         f"Доступно {sum(k in s for k in CHECKS)}/4 основных статусов. Проверка по правилам может пропускать ошибки.",
         "",
     ]
+    trace = s.get("tool_trace")
+    if trace:
+        out += [
+            "### Контроль инструментов",
+            "",
+            "| Инструмент | Результат в цепочке |",
+            "| --- | --- |",
+        ]
+        for name, status in trace["results"].items():
+            origin = trace.get("origins", {}).get(name)
+            out.append(
+                f"| {name} | " + (origin + " · " if origin else "") + status + " |"
+            )
+        if trace["flights"]:
+            out += ["", "### Flight Recorder · полученные записи", ""] + [
+                "- " + x for x in trace["flights"]
+            ]
+        out.append("")
     old = before.get("snapshot", {}) if before else {}
     dns = "dns_upstream_errors"
     if dns not in s:
@@ -830,7 +886,7 @@ def evidence(row, before=None, history=()):
             "### До и после",
             f"Между запросами Bridge прошло {minutes} мин {secs:02d} с. Период накопления счётчиков неизвестен.",
         ]
-        if dns in old and dns in s and dt > 0:
+        if dns in old and dns in s and dt > 0 and not reset_reason(s, old):
             diff = s[dns] - old[dns]
             if diff > 0:
                 out.append(
@@ -840,6 +896,31 @@ def evidence(row, before=None, history=()):
                 out.append(
                     "Счётчик ошибок DNS одинаков в обоих снимках. Рост не зафиксирован."
                 )
+    if old:
+        out += ["", "### Что изменилось", ""]
+        for k in ("wan_probe_ms", "dns_probe_ms", "anomalies_count", "core_fd_open"):
+            if k in old and k in s and old[k] != s[k]:
+                out.append(f"- {NUMBERS[k]} · {old[k]} → {s[k]}")
+        if old.get("anomalies_count") and s.get("anomalies_count"):
+            out.append("- Аномалии в обоих снимках. Состав событий может отличаться.")
+        if not ("direct" in old.get("nodes", {}) and "direct" in s.get("nodes", {})):
+            a_claims, b_claims = direct_claims(before), direct_claims(row)
+            for key in sorted(a_claims.keys() & b_claims.keys()):
+                out.append(
+                    f"- Только текст ИИ · direct {key} · {a_claims[key]} → {b_claims[key]}. Динамика не подтверждена."
+                )
+        out.append(
+            f"- Замечания сверки · {len(before.get('issues', []))} → {len(row.get('issues', []))}"
+        )
+        if before.get("guard") and row.get("guard"):
+            out.append("- Контроль заключения сработал в обоих отчётах.")
+    out.extend(node_table(s, old, dt if old else 0))
+    if s.get("fd_sources"):
+        out += [
+            "",
+            "Измерения FD · "
+            + ", ".join(f"{k} = {v}" for k, v in s["fd_sources"].items()),
+        ]
     names = {**FLAGS, **NUMBERS, "core_rss_bytes": "Память RSS"}
     for title, keys in GROUPS.items():
         rows = []
@@ -883,3 +964,412 @@ def evidence(row, before=None, history=()):
         "Прочерк означает отсутствие данных. Число записей Flight Recorder может оставаться прежним при замене старых событий новыми. Разница счётчиков не доказывает причину сбоя.",
     ]
     return "\n".join(out)
+
+
+def collect_nodes(telemetry, findings):
+    """Keep distinct sources. Never use generated prose as a counter."""
+    nodes = {}
+    for source, records in (
+        ("telemetry", telemetry.get("outbound_health")),
+        ("findings", findings),
+    ):
+        if not isinstance(records, list):
+            continue
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            if source == "findings":
+                if item.get("subsystem") != "outbounds":
+                    continue
+                item = item.get("evidence")
+                if not isinstance(item, dict):
+                    continue
+            tag = item.get("tag")
+            if (
+                not isinstance(tag, str)
+                or not re.fullmatch(r"[\w .:+@/-]{1,100}", tag)
+                or not tag.strip()
+            ):
+                continue
+            data = {
+                k: item[k]
+                for k in ("dial_ok", "dial_fail")
+                if type(item.get(k)) is int and 0 <= item[k] < 2**64
+            }
+            if not data:
+                continue
+            error = item.get("err_class" if source == "findings" else "last_err_class")
+            if isinstance(error, str) and re.fullmatch(r"[\w-]{1,64}", error):
+                data["error"] = error
+            group = nodes.setdefault(tag, {})
+            if source in group and group[source] != data:
+                group[source] = {}  # ambiguous duplicate
+            else:
+                group[source] = data
+    return nodes
+
+
+def counter(group, key):
+    values = {row[key] for row in group.values() if key in row}
+    return next(iter(values)) if len(values) == 1 and all(group.values()) else None
+
+
+def node_table(s, old, dt):
+    new, prev = s.get("nodes", {}), old.get("nodes", {})
+    lines = ["", "### Исходящие подключения", ""]
+    if not new and not prev and reset_reason(s, old):
+        lines += [reset_reason(s, old), ""]
+    if not new and not prev:
+        return lines + [
+            "Нет счётчиков outbound в данных Tachyon. Значения из текста ИИ не проверены."
+        ]
+    reset = reset_reason(s, old)
+    if reset:
+        lines += [reset + " Темп не рассчитан.", ""]
+    lines += [
+        "| Узел и источник | Успехи | Отказы | Класс ошибки |",
+        "| --- | --- | --- |",
+    ]
+    notes = []
+    skipped = 0
+    for tag in sorted(new.keys() | prev.keys()):
+        current, prior = new.get(tag, {}), prev.get(tag, {})
+        if (
+            current
+            and current == prior
+            and all(
+                v.get("dial_fail") == 0 and v.get("dial_ok") == 0 and not v.get("error")
+                for v in current.values()
+            )
+        ):
+            skipped += 1
+            continue
+        for source in sorted(current.keys() | prior.keys()):
+            a, b = prior.get(source, {}), current.get(source, {})
+
+            def cell(k):
+                value = str(b.get(k, "—"))
+                return f"{a.get(k, '—')} → {value}" if old else value
+
+            lines.append(
+                f"| {tag} · {source} | {cell('dial_ok')} | {cell('dial_fail')} | {cell('error')} |"
+            )
+        if reset or not current or not prior or dt <= 0:
+            continue
+        keys = ("dial_ok", "dial_fail")
+        pairs = [(counter(prior, k), counter(current, k)) for k in keys]
+        if any(None in p for p in pairs) or not any(
+            all(k in current[src] and k in prior[src] for k in keys)
+            for src in current.keys() & prior.keys()
+        ):
+            notes.append(f"- {tag} · нет сопоставимой пары счётчиков.")
+        elif any(y < x for x, y in pairs):
+            notes.append(f"- {tag} · возможен сброс счётчиков. Темп не рассчитан.")
+        else:
+            ok, fail = [y - x for x, y in pairs]
+            rate = f"{fail*60/dt:.2f}".replace(".", ",")
+            notes.append(f"- {tag} · успехи +{ok}, отказы +{fail} ({rate} в минуту).")
+    if skipped:
+        notes.append(f"- Без активности в обоих снимках · {skipped} узлов скрыто.")
+    return (
+        lines
+        + [""]
+        + notes
+        + [
+            "",
+            "Прирост предполагает тот же узел без сброса. По нему нельзя определить причину или конкретный хост.",
+        ]
+    )
+
+
+def review_nodes(values, text, action_ids, where):
+    nodes = values.get("nodes", {})
+    for tag, group in nodes.items():
+        if not all(group.values()) or any(
+            len({v[k] for v in group.values() if k in v}) > 1
+            for k in ("dial_fail", "dial_ok")
+        ):
+            yield f"Сверьте {tag} — источники Tachyon дают разные значения. Прирост не рассчитан."
+    for line in re.split(r"[\n;!?]+|\.(?=\s|$)", text):
+        matches = re.findall(r"\b(dial_fail|dial_ok)\s*[:=]\s*(\d{1,20})\b", line)
+        if not matches:
+            continue
+        tags = [
+            t
+            for t in nodes
+            if re.search(r"(?<![\w-])" + re.escape(t.casefold()) + r"(?![\w-])", line)
+        ]
+        if not tags and re.search(r"\bвсе\b.{0,30}\bузл", line):
+            if (
+                "остальн" not in line
+                and ("dial_fail", "0") in matches
+                and any(
+                    (counter(group, "dial_fail") or 0) > 0 for group in nodes.values()
+                )
+            ):
+                yield "Заявление об отсутствии ошибок у всех узлов противоречит счётчикам отдельных узлов."
+            continue
+        for k, token in matches:
+            value = counter(nodes[tags[0]], k) if len(tags) == 1 else None
+            if value is None:
+                yield f"Нет данных для однозначной проверки {k}={token}."
+            elif value != int(token):
+                yield f"Сверьте {tags[0]} — в отчёте {k}={token}, в снимке {value}."
+    if any(
+        isinstance(i, str) and i.split(":")[0] == "reset_outbound_pool"
+        for i in action_ids
+    ) or any(
+        action_requested(part, r"\breset_outbound_pool\b|сбро(?:с|сить|сьте) пул[а]?")
+        and not re.search(r"\bне сбрасыва|без сброса|сброс пула не", part)
+        for part in clauses(text)
+    ):
+        yield "Сброс пула может прервать соединения. До применения проверьте доступность других адресов через тот же узел."
+    for m in re.finditer(r"[^.!?\n]+", text):
+        phrase = m[0]
+        if re.search(r"не подтвержден|нет оснований|не доказан|не установлен", phrase):
+            continue
+        if re.search(
+            r"высок\w+ (?:уверенност|вероятност)|подтвержден\w* критическ", phrase
+        ):
+            if re.search(r"пул[аеу]?\b|исчерпал\w* лимит", phrase):
+                yield "Таймаут не доказывает неисправность пула или исчерпание лимита." + where(
+                    m.start()
+                )
+            elif re.search(r"outbound|исходящ\w+ подключен", phrase):
+                yield "Критичность сбоя outbound требует проверки доступности нескольких направлений." + where(
+                    m.start()
+                )
+    m = re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", text)
+    if m:
+        yield "Проверьте язык отчёта — обнаружены иероглифы." + where(m.start())
+
+
+def direct_claims(row):
+    """Only explicit, unambiguous direct counters on a single line."""
+    found = {}
+    text = row.get("answer", "").casefold().replace("*", "").replace("`", "")
+    for line in re.split(r"[\n;!?]+|\.(?=\s|$)", text):
+        if not re.search(r"(?<![\w-])direct(?![\w-])", line):
+            continue
+        for key, value in re.findall(
+            r"\b(dial_fail|dial_ok)\s*[:=]\s*(\d{1,20})\b", line
+        ):
+            found.setdefault(key, set()).add(int(value))
+    return {k: next(iter(v)) for k, v in found.items() if len(v) == 1}
+
+
+def targeted_tools(messages, known):
+    user = next(
+        (
+            m.get("content")
+            for m in reversed(messages)
+            if isinstance(m, dict) and m.get("role") == "user"
+        ),
+        None,
+    )
+    if not isinstance(user, str) or MARKER not in user:
+        return []
+    question = user.split(MARKER, 1)[0].casefold()
+    if not question.startswith("запрос:"):
+        return []
+    wanted = []
+    for line in re.split(r"[.!?;\n]", question.replace("при наличии", "")):
+        if not re.search(
+            r"\b(?:вызови(?:те)?|вызвать|используй(?:те)?|запусти(?:те)?|выполни(?:те)?|call|run|use)\b",
+            line,
+        ):
+            continue
+        if re.search(r"\b(?:не|без|нельзя|запрещено|never|not|don't)\b", line):
+            continue
+        for name in re.findall(r"\b[a-z_]+\b", line):
+            if name in known and name not in wanted:
+                wanted.append(name)
+    return wanted
+
+
+def tool_trace(data, known):
+    """Correlate only tool replies following the latest user request."""
+    messages = data["messages"]
+    wanted = targeted_tools(messages, known)
+    offered = {
+        t["function"]["name"]
+        for t in (data.get("tools") or [])
+        if isinstance(t, dict)
+        and isinstance(t.get("function"), dict)
+        and isinstance(t["function"].get("name"), str)
+    }
+    question = ""
+    pending, results, flights = {}, {}, []
+    origins = {}
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "user":
+            question = str(m.get("content", "")).split(MARKER, 1)[0]
+            origins.clear()
+            pending.clear()
+            results.clear()
+            flights.clear()
+        if role == "assistant" and isinstance(m.get("tool_calls"), list):
+            for call in m["tool_calls"]:
+                if not isinstance(call, dict) or not isinstance(
+                    call.get("function"), dict
+                ):
+                    continue
+                fn = call["function"]
+                name, cid = fn.get("name"), call.get("id", "call_0")
+                if isinstance(cid, str) and isinstance(name, str) and name in known:
+                    origins[name] = "Bridge" if cid.startswith("call_bridge_") else "ИИ"
+                    pending[cid] = (name, fn.get("arguments"))
+                    results[name] = "нет результата"
+        cid = m.get("tool_call_id")
+        if role != "tool" or not isinstance(cid, str) or cid not in pending:
+            continue
+        name, args = pending.pop(cid)
+        try:
+            obj = json.loads(m.get("content"))
+        except (ValueError, TypeError, RecursionError):
+            obj = None
+        if not isinstance(obj, dict) or not obj:
+            status = "ответ не распознан"
+        elif obj.get("error") or obj.get("ok") is False:
+            status = "ошибка инструмента"
+        elif name == "get_flight_failures":
+            entries = obj.get("entries")
+            if not isinstance(entries, list):
+                status = "ответ не распознан"
+            else:
+                status = f"записей · {len(entries)}"
+                flights.extend(flight_summary(entries, args))
+                if re.search(r"\boutbound\W{1,12}direct\b", question, re.I):
+                    try:
+                        params = json.loads(args)
+                    except (ValueError, TypeError, RecursionError):
+                        params = {}
+                    if (
+                        not isinstance(params, dict)
+                        or params.get("outbound") != "direct"
+                    ):
+                        status = "фильтр direct не подтверждён"
+        else:
+            status = "ответ получен"
+        results[name] = status
+    for name in wanted:
+        results.setdefault(
+            name, "нет вызова" if name in offered else "не предложен в запросе"
+        )
+    return dict(wanted=wanted, results=results, flights=flights, origins=origins)
+
+
+def flight_summary(entries, args):
+    try:
+        args = json.loads(args)
+    except (ValueError, TypeError, RecursionError):
+        args = {}
+    direct = isinstance(args, dict) and args.get("outbound") == "direct"
+    grouped = Counter()
+    for entry in entries[:30]:
+        if not isinstance(entry, dict):
+            continue
+        host = entry.get("host") or entry.get("domain")
+        if not isinstance(host, str) or not re.fullmatch(
+            r"[a-zA-Z0-9.:-]{1,253}", host
+        ):
+            host = "адрес скрыт или отсутствует"
+        error = entry.get("error_kind")
+        if not isinstance(error, str) or not re.fullmatch(r"[\w-]{1,60}", error):
+            error = "без класса"
+        tag = entry.get("outbound") or entry.get("outbound_tag")
+        label = (
+            "direct"
+            if tag == "direct" or (not tag and direct)
+            else "другой или неизвестный узел"
+        )
+        grouped[label, host.casefold(), error] += 1
+    return [
+        f"{tag} · {host} · {err} · {count}"
+        for (tag, host, err), count in grouped.items()
+    ]
+
+
+def tool_issues(trace):
+    for name in trace["wanted"]:
+        status = trace["results"][name]
+        if status != "ответ получен" and not status.startswith("записей"):
+            yield f"Инструмент {name} — {status}."
+
+
+def tool_status(row):
+    if row.get("calls"):
+        return ("Bridge · " if row.get("service") else "ИИ · ") + ", ".join(
+            row["calls"]
+        )
+    if row.get("code") != 200:
+        return "Ошибка запроса"
+    if row.get("returned_tools"):
+        return "Получено ответов: " + str(row["returned_tools"])
+    if row.get("tools"):
+        return "Без вызовов" + (
+            f" · запрошено пользователем: {row['wanted_count']}"
+            if row.get("wanted_count")
+            else ""
+        )
+    return "Без инструментов"
+
+
+def reset_reason(s, old):
+    if s.get("core_pid") and old.get("core_pid") and s["core_pid"] != old["core_pid"]:
+        return f"Изменился PID ядра ({old['core_pid']} → {s['core_pid']}). Вероятен перезапуск."
+    new, prev = s.get("nodes", {}), old.get("nodes", {})
+    drops = 0
+    for tag in new.keys() & prev.keys():
+        if any(
+            b[k] < a[k]
+            for src in new[tag].keys() & prev[tag].keys()
+            for a, b in [(prev[tag][src], new[tag][src])]
+            for k in ("dial_ok", "dial_fail")
+            if k in a and k in b
+        ):
+            drops += 1
+    return (
+        f"Счётчики уменьшились у {drops} узлов. Возможен общий сброс."
+        if drops >= 2
+        else ""
+    )
+
+
+def flight_issues(trace, answer):
+    status = trace["results"].get("get_flight_failures")
+    if not status:
+        return
+    text = answer.casefold().replace("*", "").replace(chr(96), "")
+    counts = Counter()
+    for item in trace["flights"]:
+        _, host, error, n = item.split(" · ")
+        counts[host, error] += int(n)
+    addresses = {host for host, error in counts}
+    count = re.search(r"всего записей\s*[:=]\s*(\d{1,8})\b", text)
+    if count and status != f"записей · {int(count[1])}":
+        yield "Сверьте число записей Flight Recorder — ответ не подтверждён результатом инструмента."
+    rows = re.findall(r"\|\s*([^|\n]+?)\s*\|\s*([\w-]+)\s*\|\s*(\d{1,8})\s*\|", text)
+    if rows and (not status.startswith("записей") or not trace["flights"]):
+        yield "Таблица Flight Recorder не подтверждена полученными записями."
+    for address, error, total in rows:
+        if address == error or address in (
+            "connect_timeout",
+            "connection_refused",
+            "dns_error",
+        ):
+            yield "Сверьте адрес назначения — вместо адреса указан класс ошибки."
+            break
+        if address in addresses and counts[address, error] != int(total):
+            yield "Сверьте класс и число отказов по адресу с записями Flight Recorder."
+            break
+        if (
+            addresses
+            and address not in addresses
+            and re.fullmatch(r"[a-z0-9.:-]+", address)
+        ):
+            yield "Сверьте адрес назначения — он отсутствует в полученной выборке Flight Recorder."
+            break
