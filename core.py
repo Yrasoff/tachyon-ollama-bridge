@@ -18,6 +18,7 @@ DEFAULT = dict(
     ssh=False,
     assist=False,
     tool_mode="explicit",
+    context_mode="balanced",
     tool_limit=3,
     tool_verify=True,
     flight_guard=True,
@@ -43,6 +44,8 @@ SSH = (
 
 
 def validate(cfg):
+    if cfg.get("context_mode", "balanced") not in reports.CONTEXT_MODES:
+        raise ValueError("Проверьте режим контекста")
     if (
         cfg.get("tool_mode", "explicit") not in ("explicit", "auto", "off")
         or type(cfg.get("tool_limit", 3)) is not int
@@ -87,6 +90,62 @@ def info(path):
     if code != 200:
         raise OSError("Ollama HTTP " + str(code))
     return json.loads(raw)
+
+
+def positive_int(n):
+    return n if type(n) is int and n > 0 else None
+
+
+def model_context(show):
+    """Only keep scalar context metadata returned by local Ollama /api/show."""
+    result = {}
+    if not isinstance(show, dict):
+        return result
+    model_info = show.get("model_info")
+    if isinstance(model_info, dict):
+        arch = model_info.get("general.architecture")
+        if isinstance(arch, str):
+            maximum = positive_int(model_info.get(arch + ".context_length"))
+            if maximum:
+                result["maximum"] = maximum
+    parameters = show.get("parameters")
+    if isinstance(parameters, str):
+        values = set(re.findall(r"(?m)^\s*num_ctx\s+(\d{1,10})\s*$", parameters))
+        if len(values) == 1 and int(next(iter(values))) > 0:
+            result["configured"] = int(next(iter(values)))
+    elif isinstance(parameters, dict):
+        configured = positive_int(parameters.get("num_ctx"))
+        if configured:
+            result["configured"] = configured
+    return result
+
+
+def payload_size(data):
+    return len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+
+def context_preflight(data, model_info, size):
+    """An approximate byte-based warning, never a tokenizer or a hard limit."""
+    configured = positive_int(model_info.get("configured"))
+    active = positive_int(model_info.get("active"))
+    capacity = active or configured
+    limit = positive_int(data.get("max_completion_tokens", data.get("max_tokens")))
+    estimate = (size + 2) // 3 + 128
+    result = dict(context_estimate=estimate)
+    if limit:
+        result["context_reserve"] = limit
+    if capacity:
+        result.update(
+            context_capacity=capacity,
+            context_source="active" if active else "configured",
+        )
+        if estimate + (limit or 0) >= capacity * 0.85:
+            result["context_warning"] = (
+                f"Оценка контекста: ≈{estimate} + {limit if limit else 'не задан'} "
+                f"токенов ответа / {capacity} ({'активный' if active else 'настроенный'}). "
+                "Возможен недостаток контекста; оценка приблизительная."
+            )
+    return result
 
 
 def prepare(d, c):
@@ -239,6 +298,7 @@ class Handler(BaseHTTPRequestHandler):
         trace = None
         hint = ""
         guide_added = False
+        context_stats = {}
         local = None
         local_control = False
         offered = {}
@@ -330,6 +390,26 @@ class Handler(BaseHTTPRequestHandler):
                     hint += mode_hint
             event("begin", start)
         try:
+            if data and not local and not probe:
+                mode = self.request_cfg.get("context_mode", "balanced")
+                before_size = payload_size(data)
+                compact = reports.optimize_context(data, mode, KNOWN)
+                sent_size = payload_size(data)
+                model_info = getattr(self.server, "context_info", {})
+                if (
+                    model_info.get("model") != data["model"]
+                    or time.monotonic() - model_info.get("sampled", 0) > 30
+                ):
+                    model_info = {}
+                context_stats = dict(
+                    context_mode=mode,
+                    context_bytes_before=before_size,
+                    sent_size=sent_size,
+                    **compact,
+                )
+                context_stats.update(context_preflight(data, model_info, sent_size))
+                if context_stats.get("context_warning"):
+                    self.server.log(context_stats["context_warning"], True)
             status, raw = (200, local) if local else query(self.path, data, 165)
             if (
                 data
@@ -358,6 +438,13 @@ class Handler(BaseHTTPRequestHandler):
             cfg = self.request_cfg
             extra = len(cfg["prompt"]) if cfg["assist"] and cfg["prompt"].strip() else 0
             stats, answer = decode(status, raw)
+            stats.update(context_stats)
+            if not local and not probe:
+                stats["primary_elapsed"] = elapsed
+                if stats.get("context_capacity") and stats.get("total") is not None:
+                    stats["context_remaining"] = max(
+                        0, stats["context_capacity"] - stats["total"]
+                    )
             stats["service"] = bool(local)
             stats["local_control"] = local_control
             if not probe:
@@ -428,6 +515,11 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 )
                 + (f" | режим инструментов={stats['tool_mode']}" if not probe else "")
+                + (
+                    f" | контекст={stats['context_mode']} · Б {stats['context_bytes_before']}→{stats['sent_size']}"
+                    if "sent_size" in stats
+                    else ""
+                )
                 + " | "
                 + stats["profile"]
                 + " | "
@@ -452,6 +544,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, cfg, log):
         validate(cfg)
         self.cfg, self.log, self.sid = cfg.copy(), log, uuid.uuid4().hex
+        self.context_info = {}
         super().__init__((HOST, PORT), Handler)
 
     def handle_error(self, *a):
@@ -629,6 +722,13 @@ def decode(status, raw):
         count = doc.get("eval_count")
         if type(duration) == int and duration > 0 and type(count) == int and count > 0:
             stats["speed"] = count * 1e9 / duration
+        duration = doc.get("prompt_eval_duration")
+        count = doc.get("prompt_eval_count")
+        cached = doc.get("prompt_eval_cached_count")
+        if type(count) is int and type(cached) is int and 0 <= cached <= count:
+            count -= cached
+        if type(duration) is int and duration > 0 and type(count) is int and count > 0:
+            stats["input_speed"] = count * 1e9 / duration
         if stats["calls"] or choice.get("finish_reason") != "stop":
             return stats, ""
         text = msg.get("content")

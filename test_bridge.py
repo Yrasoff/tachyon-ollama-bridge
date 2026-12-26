@@ -63,6 +63,77 @@ class Tests(unittest.TestCase):
             model=b.DEFAULT["model"], messages=[dict(role="system", content="SECRET")]
         )
 
+    def test_context_metadata_and_estimate(self):
+        self.assertEqual(
+            b.model_context(
+                dict(
+                    model_info={
+                        "general.architecture": "qwen35",
+                        "qwen35.context_length": 262144,
+                    },
+                    parameters="num_ctx 32768\ntemperature 0.1",
+                )
+            ),
+            dict(maximum=262144, configured=32768),
+        )
+        self.assertEqual(
+            b.model_context(dict(parameters="num_ctx 32768\nnum_ctx 4096")), {}
+        )
+        info = b.context_preflight(
+            dict(max_tokens=2048), dict(configured=32768, active=24576), 80000
+        )
+        self.assertEqual(info["context_capacity"], 24576)
+        self.assertEqual(info["context_reserve"], 2048)
+        self.assertIn("приблизительная", info["context_warning"])
+        self.assertNotIn("context_warning", b.context_preflight({}, {}, 80000))
+        payload = dict(
+            usage=dict(prompt_tokens=42, completion_tokens=10, total_tokens=52),
+            choices=[dict(message=dict(content="OK"), finish_reason="stop")],
+            prompt_eval_count=40,
+            prompt_eval_duration=1000000000,
+            eval_count=10,
+            eval_duration=500000000,
+        )
+        stats, _ = b.decode(200, json.dumps(payload).encode())
+        self.assertEqual((stats["input_speed"], stats["speed"]), (40, 20))
+
+    def test_context_transport(self):
+        import time
+
+        events = []
+        self.s.event = lambda k, v: events.append((k, v))
+        self.s.context_info = dict(
+            model=self.data["model"],
+            sampled=time.monotonic(),
+            active=32768,
+            configured=32768,
+        )
+        root = dict(
+            healthy=True,
+            telemetry=dict(
+                outbound_health=[dict(tag="direct", dial_ok=0, dial_fail=2)]
+                + [dict(tag=f"proxy-{n}", dial_ok=0, dial_fail=0) for n in range(40)]
+            ),
+        )
+        content = "Запрос: status\n" + b.reports.MARKER + json.dumps(root, indent=4)
+        self.data["messages"].append(dict(role="user", content=content))
+        for mode in ("full", "balanced", "compact"):
+            self.s.cfg["context_mode"] = mode
+            self.assertEqual(b.query(b.CHAT, self.data, port=b.PORT)[0], 200)
+            stats = events[-1][1][1]
+            self.assertEqual(stats["context_mode"], mode)
+            self.assertEqual(stats["context_remaining"], 32716)
+            self.assertEqual(
+                stats["snapshot"]["nodes"]["direct"]["telemetry"]["dial_fail"], 2
+            )
+            self.assertEqual(len(stats["snapshot"]["nodes"]), 41)
+            self.assertEqual(stats["sent_size"], b.payload_size(self.mock.payload))
+            if mode == "full":
+                self.assertEqual(self.mock.payload["messages"][-1]["content"], content)
+            else:
+                self.assertLess(stats["sent_size"], stats["context_bytes_before"])
+                self.assertEqual(stats["grouped_idle"], 40)
+
     def test_chat_and_tool(self):
         self.assertIn("PASS", b.check(self.data["model"]))
         self.assertIn("get_core_health", self.logs[-1])

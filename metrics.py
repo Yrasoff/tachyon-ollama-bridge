@@ -7,7 +7,11 @@ def worker(fn, *args):
     threading.Thread(target=fn, args=args, daemon=True).start()
 
 
-def sample():
+# Only cache scalar model metadata, not the potentially large model_info response.
+_SHOW_CACHE = {}
+
+
+def sample(model=None):
     d = {
         "cpu": psutil.cpu_percent(),
         "ram": psutil.virtual_memory().percent,
@@ -18,9 +22,38 @@ def sample():
         d["models"] = [
             m["name"] for m in b.info("/api/tags")["models"] if not m.get("remote_host")
         ]
-        d["active"] = b.info("/api/ps")["models"]
+        active = b.info("/api/ps")["models"]
+        if isinstance(active, list):
+            d["active"] = active
     except Exception:
         pass
+    if model and model in (d["models"] or []):
+        now = time.monotonic()
+        cached = _SHOW_CACHE.get(model)
+        if not cached or now - cached[0] >= (60 if cached[1] else 10):
+            info = {}
+            try:
+                status, raw = b.query("/api/show", {"model": model}, 5)
+                if status == 200:
+                    import json
+
+                    info = b.model_context(json.loads(raw))
+            except Exception:
+                pass
+            _SHOW_CACHE.clear()
+            _SHOW_CACHE[model] = (now, info)
+            cached = _SHOW_CACHE[model]
+        d["model_context"] = dict(cached[1], model=model, sampled=now)
+        item = next(
+            (
+                v
+                for v in d["active"]
+                if isinstance(v, dict) and model in (v.get("name"), v.get("model"))
+            ),
+            None,
+        )
+        if item and b.positive_int(item.get("context_length")):
+            d["model_context"]["active"] = item["context_length"]
     if os.name == "nt":
         paths = [
             Path(os.getenv("SystemRoot", "C:/Windows")) / "System32/nvidia-smi.exe",

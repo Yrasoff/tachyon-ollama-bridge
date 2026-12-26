@@ -398,8 +398,250 @@ GUIDE = (
     "Пиши по-русски. Не приписывай все ошибки узла одному хосту. Таймаут не доказывает неисправность пула. "
     "Разделяй текущие пробы и историю. Не выводи период, процент или причину из числа ошибок без соответствующих данных. "
     "При успешных пробах и одних исторических ошибках предложи повторное измерение, без смены DNS, очистки кэша и изменения маршрутов. "
-    "Не считай suppressed доказательством отказа. Если причина не установлена, прямо скажи об этом."
+    "Не считай suppressed доказательством отказа. Счётчики hs_wins, fails и plain_seg_fails desync не доказывают критический отказ без свежих проверок. Если причина не установлена, прямо скажи об этом."
 )
+CONTEXT_MODES = {
+    "full": "Полный",
+    "balanced": "Сбалансированный",
+    "compact": "Компактный",
+}
+
+
+def strict_json(text):
+    """Do not transform ambiguous JSON, nonfinite numbers or malformed payloads."""
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    def invalid(value):
+        raise ValueError("nonfinite number")
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
+
+
+def compact_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def idle_outbound_groups(entries, question):
+    """Group only exact copies of a known inactive telemetry record (apart from tag).
+
+    Preserve all common fields, tags and kinds; unknown fields, duplicates, direct,
+    WireGuard status, active/failed nodes and tags named in the question stay intact.
+    """
+    if not isinstance(entries, list):
+        return entries, [], 0
+    known = {
+        "tag",
+        "kind",
+        "type",
+        "dial_ok",
+        "dial_fail",
+        "ewma_handshake_ms",
+        "last_err_class",
+        "last_err_detail",
+        "wg_up",
+        "wg_last_handshake_age_secs",
+        "selected",
+    }
+    counts = {}
+    for entry in entries:
+        tag = entry.get("tag") if isinstance(entry, dict) else None
+        if isinstance(tag, str):
+            counts[tag] = counts.get(tag, 0) + 1
+    groups = {}
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or set(entry) - known:
+            continue
+        tag = entry.get("tag")
+        if (
+            not isinstance(tag, str)
+            or not re.fullmatch(r"[\w .:+@/-]{1,100}", tag)
+            or counts[tag] != 1
+            or tag.casefold() == "direct"
+            or tag.casefold() in question.casefold()
+            or any(
+                type(entry.get(k)) is not int or entry[k] != 0
+                for k in ("dial_ok", "dial_fail")
+            )
+            or (
+                "ewma_handshake_ms" in entry
+                and (
+                    type(entry["ewma_handshake_ms"]) is not int
+                    or entry["ewma_handshake_ms"] != 0
+                )
+            )
+            or any(
+                entry.get(k) not in (None, "")
+                for k in ("last_err_class", "last_err_detail")
+            )
+            or (
+                entry.get("selected") is not False
+                and entry.get("selected") not in (None, "")
+            )
+            or any(
+                entry.get(k) is not None
+                for k in ("wg_up", "wg_last_handshake_age_secs")
+            )
+            or any(
+                k in entry and not isinstance(entry[k], str) for k in ("kind", "type")
+            )
+        ):
+            continue
+        common = {k: v for k, v in entry.items() if k != "tag"}
+        key = json.dumps(
+            common, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        groups.setdefault(key, []).append((i, tag))
+    compacted, omitted = [], set()
+    for key, members in groups.items():
+        if len(members) < 3:
+            continue
+        compacted.append(
+            {"shared_fields": json.loads(key), "tags": [tag for _, tag in members]}
+        )
+        omitted.update(i for i, _ in members)
+    return (
+        [v for i, v in enumerate(entries) if i not in omitted],
+        compacted,
+        len(omitted),
+    )
+
+
+def optimize_context(data, mode, known):
+    """Modify only the latest recognized Tachyon user snapshot and matched tool JSON.
+
+    Full mode is unchanged. For other modes preserve unknown keys and all original
+    evidence outside the explicitly labelled grouped/auxiliary fields. The caller
+    extracts the diagnostic snapshot and tool trace before this transformation.
+    """
+    result = dict(grouped_idle=0, rag_omitted=0, incidents_omitted=0, json_messages=0)
+    if mode == "full":
+        return result
+    messages = data.get("messages", [])
+    index = next(
+        (
+            i
+            for i in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[i], dict) and messages[i].get("role") == "user"
+        ),
+        None,
+    )
+    if index is None:
+        return result
+    message = messages[index]
+    content = message.get("content")
+    if (
+        not isinstance(content, str)
+        or not content.lstrip().casefold().startswith("запрос:")
+        or MARKER not in content
+    ):
+        return result
+    prefix, _, body = content.rpartition(MARKER)
+    try:
+        root = strict_json(body)
+        if not isinstance(root, dict) or not isinstance(root.get("telemetry"), dict):
+            return result
+        # Always retain all findings, pipeline states, current counters and unknown fields.
+        # If a newer sender already uses the reserved keys, do not overwrite its data.
+        telemetry = root["telemetry"]
+        if "bridge_context" not in root and "bridge_idle_groups" not in telemetry:
+            protection = prefix
+            if isinstance(root.get("findings"), list):
+                protection += compact_json(root["findings"])
+            rows, groups, count = idle_outbound_groups(
+                telemetry.get("outbound_health"), protection
+            )
+            notice = {}
+            if groups:
+                telemetry["outbound_health"] = rows
+                telemetry["bridge_idle_groups"] = groups
+                notice["grouped_idle"] = count
+                notice["idle_groups_meaning"] = (
+                    "shared_fields applies to every tag in its group; zero counters do not prove availability."
+                )
+            if mode == "compact":
+                # Auxiliary history and RAG are not current measurements; retain all
+                # when the question explicitly concerns that material.
+                for field, key, pattern in (
+                    (
+                        "rag_hits",
+                        "rag_omitted",
+                        r"\bkb\b|search_kb|rag|баз\w*\s+знан|документ|knowledge",
+                    ),
+                    (
+                        "recent_incidents",
+                        "incidents_omitted",
+                        r"get_recent_incidents|инцидент|истори|откат|incident|history",
+                    ),
+                ):
+                    items = root.get(field)
+                    if (
+                        isinstance(items, list)
+                        and len(items) > 2
+                        and not re.search(pattern, prefix, re.I)
+                    ):
+                        root[field] = items[:2]
+                        notice[key] = len(items) - 2
+            if notice:
+                root["bridge_context"] = {
+                    "mode": mode,
+                    **notice,
+                    "meaning": "Omitted auxiliary items are not evidence of absence. Current findings and telemetry are retained.",
+                }
+            optimized = prefix + MARKER + "\n" + compact_json(root)
+            if len(optimized.encode("utf-8")) < len(content.encode("utf-8")):
+                message["content"] = optimized
+                result.update(
+                    {
+                        k: notice.get(k, 0)
+                        for k in ("grouped_idle", "rag_omitted", "incidents_omitted")
+                    }
+                )
+                result["json_messages"] += 1
+        else:
+            return result
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        return result
+    # Tool replies are never filtered/truncated: only remove JSON formatting.
+    pending = set()
+    for m in messages[index + 1 :]:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            for call in m["tool_calls"]:
+                if (
+                    isinstance(call, dict)
+                    and isinstance(call.get("id"), str)
+                    and isinstance(call.get("function"), dict)
+                    and isinstance(call["function"].get("name"), str)
+                    and call["function"].get("name") in known
+                ):
+                    pending.add(call["id"])
+        if (
+            m.get("role") != "tool"
+            or not isinstance(m.get("tool_call_id"), str)
+            or m["tool_call_id"] not in pending
+            or not isinstance(m.get("content"), str)
+        ):
+            continue
+        pending.discard(m["tool_call_id"])
+        try:
+            raw = m["content"]
+            trimmed = compact_json(strict_json(raw))
+            if len(trimmed.encode("utf-8")) < len(raw.encode("utf-8")):
+                m["content"] = trimmed
+                result["json_messages"] += 1
+        except (ValueError, TypeError, RecursionError, UnicodeError):
+            pass
+    return result
+
+
 FLAGS = {
     "healthy": "Общий статус",
     "dns_healthy": "DNS",
@@ -454,7 +696,14 @@ def health_errors(messages, fd=None):
         ):
             continue
         try:
+            ids.discard(m["tool_call_id"])
             data = json.loads(m["content"])
+            if (
+                not isinstance(data, dict)
+                or data.get("error")
+                or data.get("ok") is False
+            ):
+                continue
             if (
                 fd is not None
                 and isinstance(data, dict)
@@ -503,13 +752,16 @@ def snapshot(messages):
         if type(root.get("healthy")) is bool:
             result["healthy"] = root["healthy"]
         errors = set()
+        dns_sources = {}
         fd = {}
         total = health_errors(messages, fd)
         if valid(total):
             errors.add(total)
-        for source in [root, t]:
+            dns_sources["get_core_health"] = [total]
+        for label, source in [("root", root), ("telemetry", t)]:
             if valid(source.get("dns_upstream_errors")):
                 errors.add(source["dns_upstream_errors"])
+                dns_sources[label] = [source["dns_upstream_errors"]]
         findings = root.get("findings")
         if isinstance(findings, list):
             for f in findings:
@@ -517,6 +769,9 @@ def snapshot(messages):
                     ev = f.get("evidence")
                     if isinstance(ev, dict) and valid(ev.get("dns_upstream_errors")):
                         errors.add(ev["dns_upstream_errors"])
+                        dns_sources.setdefault("findings", []).append(
+                            ev["dns_upstream_errors"]
+                        )
         if valid(t.get("core_pid")) and t["core_pid"]:
             result["core_pid"] = t["core_pid"]
         nodes = collect_nodes(t, findings)
@@ -532,6 +787,10 @@ def snapshot(messages):
             if "core_fd_open" in result:
                 fd["telemetry"] = result["core_fd_open"]
             result["fd_sources"] = fd
+        if dns_sources:
+            result["dns_sources"] = {
+                key: sorted(set(vals)) for key, vals in dns_sources.items()
+            }
         if len(errors) == 1:
             result["dns_upstream_errors"] = errors.pop()
         elif errors:
@@ -629,6 +888,19 @@ def audit(values, answer, raw):
         issues.append(
             "Проверьте указанный период ошибок DNS. Из значения счётчика он не следует."
         )
+    for part in clauses(text):
+        if (
+            re.search(r"desync|десинхрон", part)
+            and re.search(r"критическ|системн\w+ проблем|critical", part)
+            and not re.search(
+                r"не (?:подтверж|выяв|обнаруж|доказ|означа)|нет (?:данных|доказательств|признаков)|возможн|гипотез",
+                part,
+            )
+        ):
+            issues.append(
+                "Desync: проверьте критичность по свежим событиям, объёму попыток и влиянию на клиентов. Накопленные счётчики не доказывают системный сбой."
+            )
+            break
     if values.get("healthy") and re.search(
         r"(?:требуется вмешательство администратора|вмешательство администратора требуется)",
         text.replace("не требуется вмешательство администратора", ""),
@@ -862,6 +1134,22 @@ def evidence(row, before=None, history=()):
         out.append("")
     old = before.get("snapshot", {}) if before else {}
     dns = "dns_upstream_errors"
+    if s.get("dns_sources"):
+        out += ["### DNS · раздельные источники", ""]
+        labels = {
+            "get_core_health": "get_core_health · сумма счётчиков серверов",
+            "findings": "findings · счётчики из диагностических выводов",
+            "telemetry": "telemetry",
+            "root": "Снимок Tachyon",
+        }
+        for label, vals in s["dns_sources"].items():
+            out.append(
+                "- " + labels.get(label, label) + " · " + ", ".join(map(str, vals))
+            )
+        out += [
+            "Состав серверов и период накопления могут различаться; значения не складываются. Для этих источников Bridge не рассчитывает темп без подтверждённой сопоставимости.",
+            "",
+        ]
     if dns not in s:
         out.append("**Нет данных** · Нет однозначного значения счётчика ошибок DNS.")
         candidates = [
@@ -886,7 +1174,13 @@ def evidence(row, before=None, history=()):
             "### До и после",
             f"Между запросами Bridge прошло {minutes} мин {secs:02d} с. Период накопления счётчиков неизвестен.",
         ]
-        if dns in old and dns in s and dt > 0 and not reset_reason(s, old):
+        if (
+            dns in old
+            and dns in s
+            and dt > 0
+            and not reset_reason(s, old)
+            and not (old.get("dns_sources") or s.get("dns_sources"))
+        ):
             diff = s[dns] - old[dns]
             if diff > 0:
                 out.append(
@@ -1311,6 +1605,35 @@ def tool_issues(trace):
         status = trace["results"][name]
         if not successful_tool(status):
             yield f"Инструмент {name} — {status}."
+
+
+def context_status(row):
+    if row.get("service"):
+        return "—"
+    mode = CONTEXT_MODES.get(row.get("context_mode"), "—")
+    before, after = row.get("context_bytes_before"), row.get("sent_size")
+    if type(before) is int and before > 0 and type(after) is int:
+        saved = 100 * (before - after) / before
+        return f"{mode} · −{saved:.0f}%" if saved > 0 else mode
+    return mode
+
+
+def context_details(row):
+    before, after = row.get("context_bytes_before"), row.get("sent_size")
+    if type(before) is not int or type(after) is not int:
+        return "Передача: нет данных"
+    result = f"Передача · {context_status(row)} · {before:,} → {after:,} байт".replace(
+        ",", " "
+    )
+    count = row.get("grouped_idle", 0)
+    if count:
+        result += f" · сгруппировано узлов: {count}"
+    for key, label in (("rag_omitted", "справок"), ("incidents_omitted", "инцидентов")):
+        if row.get(key):
+            result += f" · пропущено {label}: {row[key]}"
+    if row.get("context_estimate"):
+        result += f" · оценка входа ≈{row['context_estimate']} ток."
+    return result
 
 
 def tool_status(row):

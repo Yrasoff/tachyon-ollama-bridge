@@ -12,6 +12,44 @@ from PySide6.QtGui import QKeyEvent
 
 
 class QtTests(unittest.TestCase):
+    def test_context_controls_and_metrics(self):
+        w = self.w
+        self.assertEqual(w.cfg["context_mode"], "balanced")
+        w.context_mode.setCurrentIndex(w.context_mode.findData("compact"))
+        self.assertEqual(w.cfg["context_mode"], "balanced")
+        w.apply_profile()
+        self.assertEqual(w.cfg["context_mode"], "compact")
+        model = w.cfg["model"]
+        w.data = dict(
+            models=[model],
+            active=[dict(name=model, size=1, size_vram=1, context_length=32768)],
+            model_context=dict(
+                model=model, maximum=262144, configured=32768, active=32768
+            ),
+        )
+        w.lastrow = dict(
+            model=model,
+            inp=21000,
+            out=1000,
+            total=22000,
+            context_capacity=32768,
+            context_source="active",
+            context_reserve=2048,
+            speed=30.0,
+        )
+        w.last_context_row = dict(
+            w.lastrow,
+            context_mode="compact",
+            context_bytes_before=90000,
+            sent_size=60000,
+            grouped_idle=40,
+        )
+        w.update_metrics()
+        self.assertIn("262 144", w.context_limits.text())
+        self.assertIn("10 768", w.context_usage.text())
+        self.assertIn("33%", w.context_transfer.text())
+        self.assertIn("30.0", w.context_speed.text())
+
     def test_summary62(self):
         w = self.w
         s = {k: True for k in app.reports.CHECKS}

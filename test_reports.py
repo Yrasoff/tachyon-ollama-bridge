@@ -20,6 +20,144 @@ def response(content, reason="stop", **kw):
 
 
 class ReportTests(unittest.TestCase):
+    def test_context_modes_and_raw_evidence(self):
+        inactive = [
+            dict(
+                tag=f"idle-{i:02}", kind="proxy", dial_ok=0, dial_fail=0, selected=False
+            )
+            for i in range(50)
+        ]
+        preserved = [
+            dict(
+                tag="direct", dial_ok=0, dial_fail=2, last_err_class="connect_timeout"
+            ),
+            dict(tag="failed", dial_ok=0, dial_fail=1),
+            dict(tag="wireguard", dial_ok=0, dial_fail=0, wg_up=False),
+            dict(tag="new-schema", dial_ok=0, dial_fail=0, extra_metric=7),
+            dict(inactive[0]),
+        ]
+        root = dict(
+            healthy=True,
+            telemetry=dict(
+                outbound_health=inactive + preserved,
+                dns_healthy=True,
+                future_metric=123,
+            ),
+            findings=[dict(id="idle-01", severity="warn")],
+            rag_hits=[dict(text=str(i) * 200) for i in range(5)],
+            recent_incidents=[dict(id=i, detail=str(i) * 100) for i in range(5)],
+        )
+        original = (
+            "Запрос: Проверь idle-02 и direct.\n"
+            + r.MARKER
+            + "\n"
+            + json.dumps(root, indent=2)
+        )
+
+        def run(mode, content=original):
+            data = dict(messages=[dict(role="user", content=content)])
+            summary = r.optimize_context(data, mode, b.KNOWN)
+            return data["messages"][0]["content"], summary
+
+        self.assertEqual(run("full")[0], original)
+        result, stats = run("balanced")
+        self.assertLess(len(result), len(original))
+        self.assertEqual(stats["grouped_idle"], 47)
+        cleaned = json.loads(result.split(r.MARKER)[1])
+        tel = cleaned["telemetry"]
+        all_rows = tel["outbound_health"] + [
+            dict(g["shared_fields"], tag=t)
+            for g in tel["bridge_idle_groups"]
+            for t in g["tags"]
+        ]
+        key = lambda v: json.dumps(v, sort_keys=True)
+        self.assertEqual(
+            sorted(all_rows, key=key),
+            sorted(root["telemetry"]["outbound_health"], key=key),
+        )
+        self.assertEqual(cleaned["findings"], root["findings"])
+        self.assertEqual(tel["future_metric"], 123)
+        self.assertEqual(cleaned["rag_hits"], root["rag_hits"])
+        compact, stats = run("compact")
+        self.assertLess(len(compact), len(result))
+        self.assertEqual((stats["rag_omitted"], stats["incidents_omitted"]), (3, 3))
+        self.assertEqual(
+            json.loads(compact.split(r.MARKER)[1])["recent_incidents"],
+            root["recent_incidents"][:2],
+        )
+        _, stats = run(
+            "compact",
+            original.replace(
+                "Проверь idle-02 и direct.", "Проверь историю инцидентов и базу знаний"
+            ),
+        )
+        self.assertEqual((stats["rag_omitted"], stats["incidents_omitted"]), (0, 0))
+
+    def test_context_preserves_unknown_and_tool_payload(self):
+        root = dict(telemetry=dict(dns_healthy=True))
+        tool = dict(
+            entries=[dict(host="api.telegram.org", error="connect_timeout")], count=1
+        )
+        data = dict(
+            messages=[
+                dict(
+                    role="user",
+                    content="Запрос: direct\n"
+                    + r.MARKER
+                    + "\n"
+                    + json.dumps(root, indent=4),
+                ),
+                dict(
+                    role="assistant",
+                    tool_calls=[
+                        dict(id="x", function=dict(name="get_flight_failures")),
+                        dict(id="bad", function=dict(name=[])),
+                    ],
+                ),
+                dict(role="tool", tool_call_id="x", content=json.dumps(tool, indent=4)),
+                dict(role="tool", tool_call_id="unknown", content='  {\n "x": 1 }'),
+            ]
+        )
+        unknown = data["messages"][-1]["content"]
+        r.optimize_context(data, "compact", b.KNOWN)
+        self.assertEqual(json.loads(data["messages"][2]["content"]), tool)
+        self.assertEqual(data["messages"][-1]["content"], unknown)
+        for text in ('{"telemetry":{},"telemetry":{}}', '{"telemetry":{"x":NaN}}'):
+            raw = "Запрос: direct\n" + r.MARKER + text
+            data = dict(messages=[dict(role="user", content=raw)])
+            r.optimize_context(data, "compact", b.KNOWN)
+            self.assertEqual(data["messages"][0]["content"], raw)
+
+    def test_dns_sources_and_desync_guard(self):
+        root = dict(
+            healthy=True,
+            telemetry=dict(dns_upstream_errors=76),
+            findings=[dict(subsystem="dns", evidence=dict(dns_upstream_errors=12))],
+        )
+        messages = [dict(role="user", content=r.MARKER + json.dumps(root))]
+        s = r.snapshot(messages)
+        self.assertEqual(s["dns_sources"], {"telemetry": [76], "findings": [12]})
+        self.assertNotIn("dns_upstream_errors", s)
+        report = r.evidence(dict(snapshot=s, observed=100, issues=[]))
+        self.assertIn("раздельные источники", report)
+        self.assertIn("значения не складываются", report)
+        self.assertTrue(
+            any(
+                "Desync" in v
+                for v in r.audit(
+                    s, "Выявлена критическая десинхронизация desync.", b"{}"
+                )
+            )
+        )
+        self.assertFalse(
+            any(
+                "Desync" in v
+                for v in r.audit(
+                    s, "Критическая десинхронизация не подтверждена.", b"{}"
+                )
+            )
+        )
+
     def setUp(self):
         self.cfg = dict(
             b.DEFAULT,

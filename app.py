@@ -58,6 +58,7 @@ class Panel(QMainWindow, UpdatePanel):
         self.started = time.monotonic()
         self.generation = 0
         self.lastrow = None
+        self.last_context_row = None
         self.ctx = 0
         self.selected = None
         self.tray = None
@@ -179,6 +180,24 @@ class Panel(QMainWindow, UpdatePanel):
             grid.addWidget(w, 0, i)
             grid.setColumnStretch(i, 1)
         v.addLayout(grid)
+        context_box, detail = card()
+        detail.addWidget(label("Контекст и последний запрос", "section"))
+        self.context_limits = label("—", "sub")
+        self.context_usage = label("—", "sub")
+        self.context_transfer = label("—", "sub")
+        self.context_speed = label("—", "sub")
+        self.context_warning = label("", "sub", "#f0bf68")
+        for field in (
+            self.context_limits,
+            self.context_usage,
+            self.context_transfer,
+            self.context_speed,
+            self.context_warning,
+        ):
+            field.setWordWrap(True)
+            detail.addWidget(field)
+        self.context_warning.hide()
+        v.addWidget(context_box)
         f, a = card()
         self.graph = Plot()
         self.graph.setMinimumHeight(115)
@@ -286,7 +305,12 @@ class Panel(QMainWindow, UpdatePanel):
                 "Доп. симв.",
                 "Сек.",
                 "Инструменты",
+                "Контекст",
             ]
+        )
+        self.table.horizontalHeader().setSectionResizeMode(8, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(
+            9, QHeaderView.ResizeToContents
         )
         self.table.setMinimumHeight(195)
         v.addWidget(self.table, 2)
@@ -425,6 +449,24 @@ class Panel(QMainWindow, UpdatePanel):
         general.addLayout(row(label("Температура"), None, self.temp))
         general.addLayout(row(label("Лимит токенов"), None, self.maximum))
         general.addWidget(label("Авто сохраняет параметры запроса.", "sub"))
+        self.context_mode = QComboBox()
+        for key, title in reports.CONTEXT_MODES.items():
+            self.context_mode.addItem(title, key)
+        self.context_mode.setCurrentIndex(
+            self.context_mode.findData(self.cfg["context_mode"])
+        )
+        self.applied_context = label("", "sub")
+        self.applied_context.setWordWrap(True)
+        self.context_mode.currentIndexChanged.connect(self.update_context_mode)
+        self.update_context_mode()
+        general.addLayout(row(label("Контекст"), self.context_mode))
+        general.addWidget(self.applied_context)
+        context_help = label(
+            "Полный — без сокращений; сбалансированный — группировка неактивных узлов; компактный — ещё меньше справок и истории. Размер окна Ollama не меняется.",
+            "sub",
+        )
+        context_help.setWordWrap(True)
+        general.addWidget(context_help)
         self.checkparts = QCheckBox("Проверять разделы")
         self.repair = QCheckBox("Дополнять разделы")
         self.checkparts.setChecked(self.cfg["check_sections"])
@@ -622,6 +664,16 @@ class Panel(QMainWindow, UpdatePanel):
         )
         self.applied_tools.setStyleSheet("color:" + ("#f0bf68" if changed else AQUA))
 
+    def update_context_mode(self, *args):
+        mode = self.cfg["context_mode"]
+        changed = self.context_mode.currentData() != mode
+        self.applied_context.setText(
+            "Применён: "
+            + reports.CONTEXT_MODES[mode]
+            + (" · нажмите «Применить профиль»" if changed else "")
+        )
+        self.applied_context.setStyleSheet("color:" + ("#f0bf68" if changed else AQUA))
+
     def apply_profile(self):
         if self.pending or self.test:
             return self.warn("Дождитесь окончания запросов.")
@@ -631,6 +683,7 @@ class Panel(QMainWindow, UpdatePanel):
             self.custom = self.prompt.toPlainText()
         c.update(
             tool_mode=self.tool_mode.currentData(),
+            context_mode=self.context_mode.currentData(),
             tool_limit=self.tool_limit.value(),
             tool_verify=self.tool_verify.isChecked(),
             flight_guard=self.flight_guard.isChecked(),
@@ -656,7 +709,15 @@ class Panel(QMainWindow, UpdatePanel):
         if self.s:
             self.s.cfg = c.copy()
         self.update_tool_mode()
-        self.log("Профиль применён · " + name + " · " + b.TOOL_MODES[c["tool_mode"]])
+        self.update_context_mode()
+        self.log(
+            "Профиль применён · "
+            + name
+            + " · "
+            + b.TOOL_MODES[c["tool_mode"]]
+            + " · Контекст: "
+            + reports.CONTEXT_MODES[c["context_mode"]]
+        )
         self.update_metrics()
 
     def apply(self):
@@ -936,6 +997,7 @@ class Panel(QMainWindow, UpdatePanel):
             return self.warn(str(e))
         self.logs.clear()
         self.rows.clear()
+        self.last_context_row = None
         self.recheck_result = None
         self.session.clear()
         self.latest = None
@@ -1019,6 +1081,7 @@ class Panel(QMainWindow, UpdatePanel):
                     num(x["extra"]),
                     f"{x['elapsed']:.2f}",
                     reports.tool_status(x),
+                    reports.context_status(x),
                 )
                 for x in reversed(self.session[-300:])
             ],
@@ -1058,7 +1121,11 @@ class Panel(QMainWindow, UpdatePanel):
             self.models.addItems(names)
             self.models.setCurrentText(old)
         item = next(
-            (x for x in d.get("active", []) if m in (x.get("name"), x.get("model"))),
+            (
+                x
+                for x in d.get("active", [])
+                if isinstance(x, dict) and m in (x.get("name"), x.get("model"))
+            ),
             None,
         )
         state = (
@@ -1072,9 +1139,14 @@ class Panel(QMainWindow, UpdatePanel):
             state = f"{gpu // 1048576} МиБ · " + (
                 "100% GPU" if size and gpu >= size else "Проверьте ollama ps"
             )
-        self.ctx = (item or {}).get("context_length") or 0
+        self.ctx = b.positive_int((item or {}).get("context_length")) or 0
+        model_info = d.get("model_context", {})
+        if model_info.get("model") != m:
+            model_info = {}
+        if self.s:
+            self.s.context_info = dict(model_info)
         self.info.setText(
-            f"{m}   /   {state}   /   {self.cfg['profile']}   /   Thinking выкл.   /   Инструменты: {b.TOOL_MODES[self.cfg['tool_mode']]}"
+            f"{m}   /   {state}   /   {self.cfg['profile']}   /   Thinking выкл.   /   Инструменты: {b.TOOL_MODES[self.cfg['tool_mode']]}   /   Контекст: {reports.CONTEXT_MODES[self.cfg['context_mode']]}"
         )
         ctx, mem, gpu, cpu = self.gauges
         total = (
@@ -1092,6 +1164,65 @@ class Panel(QMainWindow, UpdatePanel):
             ),
             pct,
         )
+        self.context_limits.setText(
+            f"Максимум модели: {num(model_info.get('maximum'))}   ·   Настроен: {num(model_info.get('configured'))}   ·   Активен: {num(self.ctx or None)}"
+        )
+        last = self.lastrow if self.lastrow and self.lastrow.get("model") == m else {}
+        attempt = (
+            self.last_context_row
+            if self.last_context_row and self.last_context_row.get("model") == m
+            else {}
+        )
+        capacity = last.get("context_capacity") or self.ctx
+        remaining = (
+            max(0, capacity - last["total"])
+            if capacity and last.get("total") is not None
+            else None
+        )
+        scope = (
+            "на момент запроса"
+            if last.get("context_source") == "active"
+            else (
+                "по настроенному окну"
+                if last.get("context_source") == "configured"
+                else "по текущему окну"
+            )
+        )
+        reserve = last.get("context_reserve")
+        after_reserve = (
+            max(0, capacity - last["inp"] - reserve)
+            if capacity and reserve and last.get("inp") is not None
+            else None
+        )
+        self.context_usage.setText(
+            f"Вход: {num(last.get('inp'))}   ·   Выход: {num(last.get('out'))}   ·   Остаток: {num(remaining)} ({scope})   ·   Резерв ответа: {num(reserve)}   ·   Запас входа после резерва: {num(after_reserve)}"
+            if last
+            else "Токены: нет завершённых запросов к выбранной модели"
+        )
+        self.context_transfer.setText(
+            reports.context_details(attempt)
+            if attempt
+            else "Передача: нет замера запроса"
+        )
+
+        def speed(key):
+            value = last.get(key)
+            return (
+                f"{value:.1f} ток/с"
+                if isinstance(value, (int, float)) and value > 0
+                else "—"
+            )
+
+        self.context_speed.setText(
+            f"Скорость по API · Вход: {speed('input_speed')}   ·   Генерация: {speed('speed')}"
+        )
+        warning = attempt.get("context_warning", "")
+        if remaining is not None and capacity and remaining <= capacity * 0.15:
+            warning = (
+                warning + " " if warning else ""
+            ) + "Последний ответ использовал не менее 85% окна контекста."
+        self.context_warning.setText(warning)
+        self.context_warning.setVisible(bool(warning))
         if d.get("size"):
             mem.put(
                 f"{d['used'] / 1024:.1f} ГиБ",
@@ -1120,7 +1251,7 @@ class Panel(QMainWindow, UpdatePanel):
 
     def watch(self):
         while not self.exiting:
-            self.q.put(("stats", sample()))
+            self.q.put(("stats", sample(self.cfg["model"])))
             time.sleep(4)
 
     def switch(self):
@@ -1155,6 +1286,9 @@ class Panel(QMainWindow, UpdatePanel):
         self.s = s
         self.tries = 0
         s.event = lambda k, d: self.q.put((k, d))
+        info = self.data.get("model_context", {})
+        if info.get("model") == s.cfg["model"]:
+            s.context_info = dict(info)
         s.start()
         self.up.setText("●  127.0.0.1:11435")
         self.up.setStyleSheet("color:" + LIME)
@@ -1248,6 +1382,8 @@ class Panel(QMainWindow, UpdatePanel):
                 self.rows = self.rows[-300:]
                 if r["total"]:
                     self.lastrow = r
+                if "sent_size" in r:
+                    self.last_context_row = r
                 try:
                     save_rows(self.rows, self.cfg)
                 except OSError:
@@ -1267,7 +1403,14 @@ class Panel(QMainWindow, UpdatePanel):
                     tokens = re.search(r"токены [0-9]+/[0-9]+/([0-9]+)", x)
                     if tokens:
                         x += f" | контекст {100*int(tokens[1])/self.ctx:.1f}% из {self.ctx}"
-                self.log(x, "Запросы" if "HTTP 200" in x else "Ошибки")
+                self.log(
+                    x,
+                    (
+                        "Система"
+                        if x.startswith("Оценка контекста:")
+                        else "Запросы" if "HTTP 200" in x else "Ошибки"
+                    ),
+                )
             elif k == "ssh" and self.s is x:
                 state = args[1]
                 ok = state == "Проверен"
