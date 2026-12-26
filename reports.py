@@ -817,7 +817,9 @@ def category(msg):
         return "Контроль запроса"
     if msg.startswith("Проверьте язык"):
         return "Язык отчёта"
-    if msg.startswith(("Сброс пула", "Смена DNS", "Очистка DNS", "Изменение маршрутов")):
+    if msg.startswith(
+        ("Сброс пула", "Смена DNS", "Очистка DNS", "Изменение маршрутов")
+    ):
         return "Проверка действия"
     if msg.startswith("Нет данных"):
         return "Нет данных"
@@ -849,7 +851,10 @@ def evidence(row, before=None, history=()):
             "| --- | --- |",
         ]
         for name, status in trace["results"].items():
-            out.append(f"| {name} | {status} |")
+            origin = trace.get("origins", {}).get(name)
+            out.append(
+                f"| {name} | " + (origin + " · " if origin else "") + status + " |"
+            )
         if trace["flights"]:
             out += ["", "### Flight Recorder · полученные записи", ""] + [
                 "- " + x for x in trace["flights"]
@@ -881,7 +886,7 @@ def evidence(row, before=None, history=()):
             "### До и после",
             f"Между запросами Bridge прошло {minutes} мин {secs:02d} с. Период накопления счётчиков неизвестен.",
         ]
-        if dns in old and dns in s and dt > 0 and not reset_reason(s,old):
+        if dns in old and dns in s and dt > 0 and not reset_reason(s, old):
             diff = s[dns] - old[dns]
             if diff > 0:
                 out.append(
@@ -1195,12 +1200,14 @@ def tool_trace(data, known):
     }
     question = ""
     pending, results, flights = {}, {}, []
+    origins = {}
     for m in messages:
         if not isinstance(m, dict):
             continue
         role = m.get("role")
         if role == "user":
             question = str(m.get("content", "")).split(MARKER, 1)[0]
+            origins.clear()
             pending.clear()
             results.clear()
             flights.clear()
@@ -1213,6 +1220,7 @@ def tool_trace(data, known):
                 fn = call["function"]
                 name, cid = fn.get("name"), call.get("id", "call_0")
                 if isinstance(cid, str) and isinstance(name, str) and name in known:
+                    origins[name] = "Bridge" if cid.startswith("call_bridge_") else "ИИ"
                     pending[cid] = (name, fn.get("arguments"))
                     results[name] = "нет результата"
         cid = m.get("tool_call_id")
@@ -1251,7 +1259,7 @@ def tool_trace(data, known):
         results.setdefault(
             name, "нет вызова" if name in offered else "не предложен в запросе"
         )
-    return dict(wanted=wanted, results=results, flights=flights)
+    return dict(wanted=wanted, results=results, flights=flights, origins=origins)
 
 
 def flight_summary(entries, args):
@@ -1294,7 +1302,9 @@ def tool_issues(trace):
 
 def tool_status(row):
     if row.get("calls"):
-        return "Запрошено: " + ", ".join(row["calls"])
+        return ("Bridge · " if row.get("service") else "ИИ · ") + ", ".join(
+            row["calls"]
+        )
     if row.get("code") != 200:
         return "Ошибка запроса"
     if row.get("returned_tools"):
@@ -1327,3 +1337,39 @@ def reset_reason(s, old):
         if drops >= 2
         else ""
     )
+
+
+def flight_issues(trace, answer):
+    status = trace["results"].get("get_flight_failures")
+    if not status:
+        return
+    text = answer.casefold().replace("*", "").replace(chr(96), "")
+    counts = Counter()
+    for item in trace["flights"]:
+        _, host, error, n = item.split(" · ")
+        counts[host, error] += int(n)
+    addresses = {host for host, error in counts}
+    count = re.search(r"всего записей\s*[:=]\s*(\d{1,8})\b", text)
+    if count and status != f"записей · {int(count[1])}":
+        yield "Сверьте число записей Flight Recorder — ответ не подтверждён результатом инструмента."
+    rows = re.findall(r"\|\s*([^|\n]+?)\s*\|\s*([\w-]+)\s*\|\s*(\d{1,8})\s*\|", text)
+    if rows and (not status.startswith("записей") or not trace["flights"]):
+        yield "Таблица Flight Recorder не подтверждена полученными записями."
+    for address, error, total in rows:
+        if address == error or address in (
+            "connect_timeout",
+            "connection_refused",
+            "dns_error",
+        ):
+            yield "Сверьте адрес назначения — вместо адреса указан класс ошибки."
+            break
+        if address in addresses and counts[address, error] != int(total):
+            yield "Сверьте класс и число отказов по адресу с записями Flight Recorder."
+            break
+        if (
+            addresses
+            and address not in addresses
+            and re.fullmatch(r"[a-z0-9.:-]+", address)
+        ):
+            yield "Сверьте адрес назначения — он отсутствует в полученной выборке Flight Recorder."
+            break

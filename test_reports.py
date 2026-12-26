@@ -660,3 +660,22 @@ class Bridge64(unittest.TestCase):
         self.assertNotIn("в минуту", out)
         self.assertNotIn("d · telemetry", out)
         self.assertIn("PID", r.reset_reason(dict(core_pid=8032), dict(core_pid=22387)))
+
+
+class Bridge65(unittest.TestCase):
+    def test_fabricated_address(self):
+        trace = dict(results={"get_flight_failures": "нет вызова"}, flights=[])
+        answer = "| connect_timeout | connect_timeout | 2 | **Всего записей:** 2"
+        problems = list(r.flight_issues(trace, answer))
+        self.assertEqual(len(problems), 3)
+        trace.update(
+            results={"get_flight_failures": "записей · 2"},
+            flights=["direct · api.telegram.org · connect_timeout · 2"],
+        )
+        self.assertFalse(
+            list(
+                r.flight_issues(
+                    trace, answer.replace("connect_timeout", "api.telegram.org", 1)
+                )
+            )
+        )
