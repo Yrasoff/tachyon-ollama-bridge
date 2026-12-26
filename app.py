@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.6.3 • Windows"""
+"""Tachyon Ollama Bridge 0.6.5 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -367,6 +367,7 @@ class Panel(QMainWindow, UpdatePanel):
         columns.addWidget(self.prompt, 65)
         panel = QFrame()
         panel.setObjectName("card")
+        panel.setMinimumWidth(365)
         right = QVBoxLayout(panel)
         right.setSpacing(7)
         tabs = QTabWidget()
@@ -377,6 +378,33 @@ class Panel(QMainWindow, UpdatePanel):
         gen, control = QWidget(), QWidget()
         tabs.addTab(gen, "Генерация")
         tabs.addTab(control, "Заключение")
+        tools = QWidget()
+        tabs.addTab(tools, "Инструменты")
+        layout = QVBoxLayout(tools)
+        layout.setContentsMargins(0, 5, 0, 0)
+        self.tool_mode = QComboBox()
+        for key, title in b.TOOL_MODES.items():
+            self.tool_mode.addItem(title, key)
+        self.tool_mode.setCurrentIndex(self.tool_mode.findData(self.cfg["tool_mode"]))
+        self.tool_limit = QSpinBox()
+        self.tool_limit.setRange(1, 4)
+        self.tool_limit.setToolTip("От 1 до 4 инструментов. По умолчанию 3.")
+        self.tool_limit.setValue(self.cfg["tool_limit"])
+        self.tool_verify = QCheckBox("Проверять выполнение запроса")
+        self.flight_guard = QCheckBox("Сверять ответы Flight Recorder")
+        self.tool_verify.setChecked(self.cfg["tool_verify"])
+        self.flight_guard.setChecked(self.cfg["flight_guard"])
+        layout.addWidget(self.tool_mode)
+        layout.addLayout(row(label("Лимит на запрос"), None, self.tool_limit))
+        layout.addWidget(self.tool_verify)
+        layout.addWidget(self.flight_guard)
+        tip = label(
+            "Только чтение. Для явного вызова начните строку с «Вызови» и имени инструмента.",
+            "sub",
+        )
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+        layout.addStretch()
         general, checks = QVBoxLayout(gen), QVBoxLayout(control)
         for group in (general, checks):
             group.setContentsMargins(0, 5, 0, 0)
@@ -585,6 +613,10 @@ class Panel(QMainWindow, UpdatePanel):
         if name == "Пользовательский":
             self.custom = self.prompt.toPlainText()
         c.update(
+            tool_mode=self.tool_mode.currentData(),
+            tool_limit=self.tool_limit.value(),
+            tool_verify=self.tool_verify.isChecked(),
+            flight_guard=self.flight_guard.isChecked(),
             check_sections=self.checkparts.isChecked(),
             repair=self.repair.isChecked(),
             conclusion=list(reports.MODES)[self.mode.currentIndex()],
@@ -915,7 +947,7 @@ class Panel(QMainWindow, UpdatePanel):
         )
 
     def refresh(self):
-        rec = self.session
+        rec = [x for x in self.session if not x.get("service")]
         good = [x for x in rec if x["code"] == 200]
         sums = sum(x["total"] or 0 for x in rec)
         avg = sum(x["elapsed"] for x in rec) / max(1, len(rec))
@@ -923,7 +955,7 @@ class Panel(QMainWindow, UpdatePanel):
         self.graph.values([x["elapsed"] for x in rec])
         self.vol.values([x["total"] or 0 for x in rec])
         self.aggregate.setText(
-            f"{len(rec)} запросов    /    {len(good)} успешных    /    {num(sums)} токенов    /    {avg:.2f} с в среднем"
+            f"Ollama · {len(rec)} запросов / {len(good)} успешных / {num(sums)} токенов / {avg:.2f} с    ·    Bridge · {len(self.session)-len(rec)} служебных"
         )
         for l, value in zip(
             self.numbers,
@@ -944,10 +976,10 @@ class Panel(QMainWindow, UpdatePanel):
                     x["code"],
                     f"{x['elapsed']:.2f}",
                     num(x["total"]),
-                    ", ".join(x["calls"])
+                    (reports.tool_status(x) if x["calls"] else "")
                     or ("Ответ" if x["code"] == 200 else "Ошибка"),
                 )
-                for x in reversed(rec[-6:])
+                for x in reversed(self.session[-6:])
             ],
         )
         fill(
@@ -962,9 +994,9 @@ class Panel(QMainWindow, UpdatePanel):
                     num(x["size"]),
                     num(x["extra"]),
                     f"{x['elapsed']:.2f}",
-                    ", ".join(x["calls"]) or "—",
+                    reports.tool_status(x),
                 )
-                for x in reversed(rec[-300:])
+                for x in reversed(self.session[-300:])
             ],
         )
         limit = self.cfg["limit"] if self.cfg["reports"] else 0

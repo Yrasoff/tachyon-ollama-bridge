@@ -584,3 +584,98 @@ class Bridge63(unittest.TestCase):
         output = r.evidence(new, old)
         self.assertIn("Только текст ИИ · direct dial_fail · 1903 → 2249", output)
         self.assertNotIn("7,61", output)
+
+
+class Bridge64(unittest.TestCase):
+    def trace(
+        self,
+        obj,
+        question="Вызови get_flight_failures outbound: direct",
+        args='{"outbound":"direct"}',
+        cid="x",
+    ):
+        name = "get_flight_failures"
+        user = dict(
+            role="user",
+            content="Запрос: " + question + "\n" + r.MARKER + '{"telemetry":{}}',
+        )
+        call = dict(
+            role="assistant",
+            tool_calls=[dict(id="x", function=dict(name=name, arguments=args))],
+        )
+        tool = dict(role="tool", tool_call_id=cid, content=json.dumps(obj))
+        return r.tool_trace(
+            dict(messages=[user, call, tool], tools=[dict(function=dict(name=name))]),
+            b.KNOWN,
+        )
+
+    def test_control(self):
+        for obj in [dict(error="SECRET", entries=[]), {}, dict(entries=None)]:
+            trace = self.trace(obj)
+            self.assertTrue(list(r.tool_issues(trace)))
+            self.assertNotIn("SECRET", str(trace))
+        self.assertTrue(list(r.tool_issues(self.trace(dict(entries=[]), args="{}"))))
+        self.assertTrue(list(r.tool_issues(self.trace(dict(entries=[]), cid="no"))))
+        self.assertFalse(list(r.tool_issues(self.trace(dict(entries=[])))))
+        self.assertFalse(self.trace({}, "Не вызывай get_flight_failures")["wanted"])
+
+    def test_domains(self):
+        e = dict(host="api.telegram.org", error_kind="connect_timeout", token="SECRET")
+        trace = self.trace(dict(entries=[e, e, dict(host="https://secret/path")]))
+        result = r.evidence(dict(snapshot=dict(tool_trace=trace)))
+        self.assertIn("direct · api.telegram.org · connect_timeout · 2", result)
+        self.assertNotIn("secret", result.lower())
+
+    def test_scope(self):
+        q = "Запрос: Обязательно вызови инструмент get_flight_failures. Дополнительно вызови get_anomalies и get_core_health, если они доступны."
+        m = dict(role="user", content=q + r.MARKER + "вызови get_recent_logs")
+        trace = r.tool_trace(
+            dict(messages=[m], tools=[dict(function=dict(name="get_core_health"))]),
+            b.KNOWN,
+        )
+        self.assertEqual(len(trace["wanted"]), 3)
+        self.assertEqual(trace["results"]["get_core_health"], "нет вызова")
+        self.assertEqual(len(list(r.tool_issues(trace))), 3)
+
+    def test_split(self):
+        msg = "Все 59 узлов показывают dial_fail=0, dial_ok=0. Один узел direct имеет dial_fail=2."
+        s = {"nodes": {"direct": {"telemetry": {"dial_fail": 2, "dial_ok": 0}}}}
+        issues = r.audit(s, msg, b"{}")
+        self.assertFalse(any("Сверьте direct" in v for v in issues))
+        self.assertEqual(r.direct_claims(dict(answer=msg)), dict(dial_fail=2))
+        self.assertTrue(any("всех узлов" in v for v in issues))
+
+    def test_reset(self):
+        def snap(a, b, c):
+            return dict(
+                nodes={
+                    name: dict(telemetry=dict(dial_ok=value, dial_fail=0))
+                    for name, value in zip("abcd", (a, b, c, 0))
+                }
+            )
+
+        a, b2 = snap(72, 503, 1), snap(2, 0, 10)
+        out = " ".join(r.node_table(b2, a, 610))
+        self.assertIn("общий сброс", out)
+        self.assertNotIn("в минуту", out)
+        self.assertNotIn("d · telemetry", out)
+        self.assertIn("PID", r.reset_reason(dict(core_pid=8032), dict(core_pid=22387)))
+
+
+class Bridge65(unittest.TestCase):
+    def test_fabricated_address(self):
+        trace = dict(results={"get_flight_failures": "нет вызова"}, flights=[])
+        answer = "| connect_timeout | connect_timeout | 2 | **Всего записей:** 2"
+        problems = list(r.flight_issues(trace, answer))
+        self.assertEqual(len(problems), 3)
+        trace.update(
+            results={"get_flight_failures": "записей · 2"},
+            flights=["direct · api.telegram.org · connect_timeout · 2"],
+        )
+        self.assertFalse(
+            list(
+                r.flight_issues(
+                    trace, answer.replace("connect_timeout", "api.telegram.org", 1)
+                )
+            )
+        )

@@ -207,6 +207,43 @@ class QtTests(unittest.TestCase):
             w.stop()
             mock.shutdown()
 
+    def test_tools65(self):
+        w = self.w
+        self.assertEqual(w.tool_mode.currentData(), "explicit")
+        w.tool_mode.setCurrentIndex(w.tool_mode.findData("off"))
+        w.tool_limit.setValue(2)
+        w.tool_verify.setChecked(False)
+        w.flight_guard.setChecked(False)
+        w.apply_profile()
+        cfg = storage.load()
+        self.assertEqual(
+            (
+                cfg["tool_mode"],
+                cfg["tool_limit"],
+                cfg["tool_verify"],
+                cfg["flight_guard"],
+            ),
+            ("off", 2, False, False),
+        )
+        w.session = [
+            dict(
+                service=True,
+                time=0,
+                code=200,
+                elapsed=0.1,
+                inp=None,
+                out=None,
+                total=None,
+                size=12,
+                extra=0,
+                calls=["get_core_health"],
+            )
+        ]
+        w.refresh()
+        self.assertIn("Ollama · 0", w.aggregate.text())
+        self.assertIn("Bridge · 1", w.aggregate.text())
+        self.assertIn("Bridge", w.table.item(0, 8).text())
+
     def test_review_options(self):
         w = self.w
         self.assertEqual(w.mode.currentText(), "Гибридный")
@@ -297,7 +334,7 @@ class QtTests(unittest.TestCase):
     def test_current_release(self):
         w = self.w
         w.go(7)
-        info = dict(version="0.6.3", notes="### **Test**", sha="a" * 64, pre=True)
+        info = dict(version="0.6.5", notes="### **Test**", sha="a" * 64, pre=True)
         w.update_result(("check", info, None))
         self.assertFalse(w.install_btn.isEnabled())
         self.assertIn("последняя", w.install_btn.text())
@@ -307,7 +344,7 @@ class QtTests(unittest.TestCase):
 
     def test_update_retry(self):
         w = self.w
-        info = dict(version="0.6.4", notes="Test", sha="b" * 64, pre=True)
+        info = dict(version="0.6.6", notes="Test", sha="b" * 64, pre=True)
         with patch.object(w, "tray") as tray:
             for _ in range(2):
                 w.update_result(("check", info, None))
@@ -323,10 +360,10 @@ class QtTests(unittest.TestCase):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.6.4", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.6.6", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.6.4", w.available.text())
+        self.assertIn("0.6.6", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])
