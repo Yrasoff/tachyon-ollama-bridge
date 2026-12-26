@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.6.2 • Windows"""
+"""Tachyon Ollama Bridge 0.6.3 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -665,6 +665,8 @@ class Panel(QMainWindow, UpdatePanel):
             if False in flags
             else (("Штатное", AQUA) if all(flags) else ("Мало данных", MUTED))
         )
+        if all(flags) and s.get("anomalies_count"):
+            state, color = "Есть аномалии", "#f0bf68"
         issues = r.get("issues", [])
         mismatch = sum(
             reports.category(i) in ("Противоречие", "Расхождение") for i in issues
@@ -746,8 +748,23 @@ class Panel(QMainWindow, UpdatePanel):
         self.follow = False
         self.auditbtn.hide()
         self.diffbtn.setText("Вернуться к отчёту")
+        sections, _ = reports.scan(r["original"])
+        original = next(
+            (
+                "\n".join(body)
+                for _, title, body in sections
+                if reports.norm(title) == "итоговое заключение"
+            ),
+            "",
+        )
+        prefix = (
+            ("Исходное заключение ИИ до проверки\n\n" + original + "\n\n")
+            if original
+            else ""
+        )
         self.answer.setPlainText(
-            "\n".join(
+            prefix
+            + "\n".join(
                 difflib.unified_diff(
                     r["original"].splitlines(),
                     r["answer"].splitlines(),

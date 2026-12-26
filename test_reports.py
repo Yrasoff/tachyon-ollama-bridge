@@ -501,3 +501,86 @@ class Audit62(unittest.TestCase):
                 b"{}",
             )
         )
+
+
+class Bridge63(unittest.TestCase):
+    def snap(self, fail, other=None, tag="direct"):
+        node = dict(
+            tag=tag, dial_ok=0, dial_fail=fail, last_err_class="connect_timeout"
+        )
+        root = dict(telemetry=dict(outbound_health=[node], core_fd_open=56))
+        if other is not None:
+            root["findings"] = [
+                dict(
+                    subsystem="outbounds",
+                    evidence=dict(
+                        tag=tag, dial_ok=0, dial_fail=other, err_class="connect_timeout"
+                    ),
+                )
+            ]
+        return r.snapshot([dict(role="user", content=r.MARKER + json.dumps(root))])
+
+    def test_comparison(self):
+        old = dict(snapshot=self.snap(1903), observed=0)
+        new = dict(snapshot=self.snap(2249, 2249), observed=2729)
+        result = r.evidence(new, old)
+        self.assertIn("+346 (7,61 в минуту)", result)
+        self.assertIn("connect_timeout", result)
+        self.assertIn(
+            "возможен сброс",
+            " ".join(r.node_table(old["snapshot"], new["snapshot"], 1)),
+        )
+
+    def test_conflict(self):
+        v = self.snap(2249, 2220)
+        self.assertIn("источники", r.audit(v, "", b"{}")[0])
+        self.assertNotIn("+346", " ".join(r.node_table(v, self.snap(1903), 2729)))
+        self.assertNotIn("nodes", self.snap(2, tag="x|bad"))
+        self.assertNotIn("dial_fail", self.snap(True)["nodes"]["direct"]["telemetry"])
+        self.assertFalse(
+            r.audit(self.snap(2249), "direct: dial_fail=2249, dial_ok=0", b"{}")
+        )
+        self.assertIn(
+            "Сверьте", r.audit(self.snap(2249), "direct: dial_fail=1903", b"{}")[0]
+        )
+        self.assertIn("Нет данных", r.audit({}, "direct: dial_fail=2249", b"{}")[0])
+
+    def test_review(self):
+        answer = (
+            "## 5. Причины\nВысокая уверенность в том, что проблема локализована в пуле узла «direct».\n"
+            "или遭遇了 блокировку\n1. **reset_outbound_pool:direct**"
+        )
+        msgs = r.audit(self.snap(2249), answer, b"{}")
+        self.assertEqual(len(msgs), 3)
+        self.assertFalse(r.audit({}, "Не выполняйте reset_outbound_pool:direct", b"{}"))
+        self.assertFalse(r.audit({}, "Ранее выполнен сброс пула", b"{}"))
+
+    def test_fd_sources(self):
+        msg = dict(
+            role="user",
+            content=r.MARKER + json.dumps(dict(telemetry=dict(core_fd_open=56))),
+        )
+        call = dict(
+            role="assistant",
+            tool_calls=[dict(id="a", function=dict(name="get_core_health"))],
+        )
+        tool = dict(role="tool", tool_call_id="a", content='{"fds":{"open":58}}')
+        v = r.snapshot([msg, call, tool])
+        self.assertFalse(r.audit(v, "FD 56/65535 и FD 58/65535", b"{}"))
+        self.assertTrue(r.audit(v, "FD 56/65535 и FD 59/65535", b"{}"))
+        self.assertNotIn("fd_sources", r.snapshot([msg, tool]))
+
+    def test_text_only(self):
+        old = dict(
+            snapshot=dict(healthy=True),
+            observed=0,
+            answer="Узел direct: dial_fail=1903",
+        )
+        new = dict(
+            snapshot=dict(healthy=True),
+            observed=2729,
+            answer="узел «direct» показывает dial_fail=2249",
+        )
+        output = r.evidence(new, old)
+        self.assertIn("Только текст ИИ · direct dial_fail · 1903 → 2249", output)
+        self.assertNotIn("7,61", output)
