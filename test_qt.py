@@ -211,11 +211,15 @@ class QtTests(unittest.TestCase):
         w = self.w
         self.assertEqual(w.tool_mode.currentData(), "explicit")
         w.tool_mode.setCurrentIndex(w.tool_mode.findData("off"))
+        self.assertIn("Применён: Явные", w.applied_tools.text())
+        self.assertIn("Применить профиль", w.applied_tools.text())
         w.tool_limit.setValue(2)
         w.tool_verify.setChecked(False)
         w.flight_guard.setChecked(False)
         w.apply_profile()
         cfg = storage.load()
+        self.assertEqual(w.applied_tools.text(), "Применён: Отключены")
+        self.assertIn("Инструменты: Отключены", w.info.text())
         self.assertEqual(
             (
                 cfg["tool_mode"],
@@ -243,6 +247,19 @@ class QtTests(unittest.TestCase):
         self.assertIn("Ollama · 0", w.aggregate.text())
         self.assertIn("Bridge · 1", w.aggregate.text())
         self.assertIn("Bridge", w.table.item(0, 8).text())
+        w.session.append(
+            dict(w.session[0], calls=[], local_control=True, tool_mode="off")
+        )
+        w.refresh()
+        self.assertIn("Bridge · 2", w.aggregate.text())
+        self.assertIn("запрос не выполнен", w.table.item(0, 8).text())
+        w.pending.add(1)
+        w.tool_mode.setCurrentIndex(w.tool_mode.findData("auto"))
+        with patch.object(w, "warn") as warn:
+            w.apply_profile()
+            warn.assert_called_once()
+        self.assertEqual(storage.load()["tool_mode"], "off")
+        w.pending.clear()
 
     def test_review_options(self):
         w = self.w
@@ -334,7 +351,9 @@ class QtTests(unittest.TestCase):
     def test_current_release(self):
         w = self.w
         w.go(7)
-        info = dict(version="0.6.5", notes="### **Test**", sha="a" * 64, pre=True)
+        info = dict(
+            version=app.updates.CURRENT, notes="### **Test**", sha="a" * 64, pre=True
+        )
         w.update_result(("check", info, None))
         self.assertFalse(w.install_btn.isEnabled())
         self.assertIn("последняя", w.install_btn.text())
@@ -344,7 +363,7 @@ class QtTests(unittest.TestCase):
 
     def test_update_retry(self):
         w = self.w
-        info = dict(version="0.6.6", notes="Test", sha="b" * 64, pre=True)
+        info = dict(version="0.7.1", notes="Test", sha="b" * 64, pre=True)
         with patch.object(w, "tray") as tray:
             for _ in range(2):
                 w.update_result(("check", info, None))
@@ -360,10 +379,10 @@ class QtTests(unittest.TestCase):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.6.6", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.7.1", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.6.6", w.available.text())
+        self.assertIn("0.7.1", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])

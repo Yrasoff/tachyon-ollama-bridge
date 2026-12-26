@@ -29,7 +29,7 @@ class Mock(b.BaseHTTPRequestHandler):
                 400,
             )
         m = {"content": "OK"}
-        if "tools" in d:
+        if "tools" in d or d.get("test_unsolicited_call"):
             m = {
                 "tool_calls": [
                     {"function": {"name": "get_core_health", "arguments": "{}"}}
@@ -124,7 +124,9 @@ class Tests(unittest.TestCase):
         stats = events[-1][1][1]
         self.assertEqual(stats["wanted_count"], 1)
         self.assertIn("get_flight_failures", stats["issues"][0])
-        self.assertIn("целевого", self.mock.payload["messages"][0]["content"])
+        self.assertFalse(hasattr(self.mock, "payload"))
+        self.assertTrue(stats["local_control"])
+        self.assertEqual(stats["returned_tools"], 0)
         self.assertNotIn("retry", stats)
 
     def tool_request(self, question, names):
@@ -215,6 +217,9 @@ class Tests(unittest.TestCase):
         self.assertNotIn("tool_calls", msg)
         self.assertIn("лимит вызовов", str(stats["issues"]))
         self.assertIn("ошибка инструмента", str(stats["issues"]))
+        self.assertEqual(stats["returned_tools"], 2)
+        self.assertEqual(stats["unfulfilled_tools"], 3)
+        self.assertTrue(stats["local_control"])
 
     def test_auto_and_off(self):
         self.tool_request("Вызови get_core_health", ["get_core_health"])
@@ -222,10 +227,21 @@ class Tests(unittest.TestCase):
         msg, stats = self.send_step()
         self.assertFalse(stats["service"])
         self.assertIn("ИИ", b.reports.tool_status(stats))
+        previous = self.mock.payload
         self.s.cfg.update(tool_mode="off")
         msg, stats = self.send_step()
         self.assertNotIn("tool_calls", msg)
         self.assertIn("отключены", str(stats["issues"]))
+        self.assertIs(self.mock.payload, previous)
+        self.assertTrue(stats["local_control"])
+        self.assertEqual(stats["returned_tools"], 0)
+        self.assertFalse(stats["tools"])
+        self.assertIsNone(stats["total"])
+        self.assertIn("Bridge", b.reports.tool_status(stats))
+        doc = json.loads(msg["content"])
+        self.assertIn("отключены", doc["analysis"])
+        self.assertEqual(doc["remediation_plan"], [])
+        self.assertEqual(doc["confidence"], 0.0)
 
     def test_invalid_args_and_no_offer(self):
         self.tool_request(
@@ -233,9 +249,134 @@ class Tests(unittest.TestCase):
             ["get_flight_failures"],
         )
         msg, stats = self.send_step()
-        self.assertNotIn("tools", self.mock.payload)
+        self.assertFalse(hasattr(self.mock, "payload"))
         self.assertIn("параметры", str(stats["issues"]))
         self.assertIn("не предложен", str(stats["issues"]))
+        self.assertTrue(stats["local_control"])
+        self.assertEqual(stats["returned_tools"], 0)
+
+    def test_off_exact_user_request(self):
+        self.tool_request(
+            "Вызови get_core_health и покажи текущее состояние ядра.",
+            ["get_core_health"],
+        )
+        self.s.cfg.update(tool_mode="off", repair=True, tool_verify=False)
+        msg, stats = self.send_step()
+        self.assertFalse(hasattr(self.mock, "payload"))
+        self.assertTrue(stats["service"])
+        self.assertTrue(stats["local_control"])
+        self.assertEqual(stats["tool_mode"], "off")
+        self.assertFalse(stats["tools"])
+        self.assertEqual(stats["returned_tools"], 0)
+        self.assertIn("вызовы отключены", json.loads(msg["content"])["analysis"])
+        self.assertIn("запрос не выполнен", b.reports.tool_status(stats))
+        self.assertNotIn("retry", stats)
+
+    def test_invalid_limit_999(self):
+        self.tool_request(
+            "Вызови get_flight_failures с параметрами outbound: direct, limit: 999.",
+            ["get_flight_failures"],
+        )
+        msg, stats = self.send_step()
+        self.assertFalse(hasattr(self.mock, "payload"))
+        self.assertTrue(stats["local_control"])
+        self.assertEqual(stats["returned_tools"], 0)
+        self.assertEqual(stats["unfulfilled_tools"], 1)
+        self.assertIn("1–30", json.loads(msg["content"])["analysis"])
+
+    def test_off_general_diagnostic_and_probe(self):
+        self.tool_request("Объясни состояние системы.", ["get_core_health"])
+        self.s.cfg.update(tool_mode="off")
+        msg, stats = self.send_step()
+        self.assertEqual(msg["content"], "OK")
+        self.assertFalse(stats["service"])
+        self.assertNotIn("tools", self.mock.payload)
+        self.assertNotIn("tool_choice", self.mock.payload)
+        self.assertIn("анализ снимка", b.reports.tool_status(stats))
+        self.assertIn(
+            "новые вызовы инструментов отключены",
+            self.mock.payload["messages"][0]["content"],
+        )
+        self.assertGreater(stats["extra"], 0)
+        self.assertIn("PASS", b.check(self.data["model"]))
+
+    def test_off_rejects_unsolicited_model_call(self):
+        self.tool_request("Объясни состояние системы.", ["get_core_health"])
+        self.s.cfg.update(tool_mode="off")
+        self.data["test_unsolicited_call"] = True
+        status, raw = b.query(b.CHAT, self.data, port=b.PORT)
+        self.assertEqual(status, 502)
+        self.assertIn("Rejected", json.loads(raw)["error"]["message"])
+        self.assertFalse(self.events[-1][1][1]["calls"])
+
+    def test_unmatched_reply_is_not_received(self):
+        self.tool_request("Вызови get_core_health.", ["get_core_health"])
+        msg, _ = self.send_step()
+        self.data["messages"] += [
+            msg,
+            dict(role="tool", tool_call_id="unmatched", content='{"healthy":true}'),
+        ]
+        msg, stats = self.send_step()
+        self.assertTrue(stats["local_control"])
+        self.assertEqual(stats["returned_tools"], 0)
+        self.assertIn("нет результата", json.loads(msg["content"])["analysis"])
+        self.assertFalse(hasattr(self.mock, "payload"))
+
+    def test_explicit_without_telemetry(self):
+        self.tool_request("Вызови get_core_health.", ["get_core_health"])
+        self.data["messages"][-1]["content"] = (
+            "Запрос: Вызови get_core_health.\n" + b.reports.MARKER + "{}"
+        )
+        self.s.cfg.update(tool_mode="off")
+        msg, stats = self.send_step()
+        self.assertFalse(hasattr(self.mock, "payload"))
+        self.assertTrue(stats["local_control"])
+        self.assertEqual(stats["snapshot"]["tool_trace"]["received_count"], 0)
+
+    def test_tool_choice_none(self):
+        self.tool_request("Вызови get_core_health.", ["get_core_health"])
+        self.data["tool_choice"] = "none"
+        msg, stats = self.send_step()
+        self.assertTrue(stats["local_control"])
+        self.assertFalse(hasattr(self.mock, "payload"))
+
+    def test_partial_target_results(self):
+        names = ["get_core_health", "get_flight_failures"]
+        self.tool_request(
+            "Вызови get_core_health. Вызови get_flight_failures limit: 999.",
+            names,
+        )
+        msg, stats = self.send_step()
+        call = msg["tool_calls"][0]
+        self.data["messages"] += [
+            msg,
+            dict(role="tool", tool_call_id=call["id"], content='{"healthy":true}'),
+        ]
+        msg, stats = self.send_step()
+        self.assertFalse(stats["service"])
+        self.assertEqual(stats["returned_tools"], 1)
+        self.assertEqual(stats["unfulfilled_tools"], 1)
+        self.assertIn(
+            "проверьте команду и параметры", self.mock.payload["messages"][0]["content"]
+        )
+        self.assertIn("без результата: 1", b.reports.tool_status(stats))
+
+    def test_empty_flight_result_is_real_reply(self):
+        name = "get_flight_failures"
+        self.tool_request("Вызови get_flight_failures limit: 30.", [name])
+        msg, stats = self.send_step()
+        call = msg["tool_calls"][0]
+        self.data["messages"] += [
+            msg,
+            dict(role="tool", tool_call_id=call["id"], content='{"entries":[]}'),
+        ]
+        msg, stats = self.send_step()
+        self.assertFalse(stats["service"])
+        self.assertEqual(stats["returned_tools"], 1)
+        self.assertEqual(stats["unfulfilled_tools"], 0)
+        self.assertEqual(
+            stats["snapshot"]["tool_trace"]["results"][name], "записей · 0"
+        )
 
     def test_argument_validation(self):
         for name, args in [

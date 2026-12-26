@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.6.5 • Windows"""
+"""Tachyon Ollama Bridge 0.7.0 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -386,6 +386,10 @@ class Panel(QMainWindow, UpdatePanel):
         for key, title in b.TOOL_MODES.items():
             self.tool_mode.addItem(title, key)
         self.tool_mode.setCurrentIndex(self.tool_mode.findData(self.cfg["tool_mode"]))
+        self.applied_tools = label("", "sub")
+        self.applied_tools.setWordWrap(True)
+        self.tool_mode.currentIndexChanged.connect(self.update_tool_mode)
+        self.update_tool_mode()
         self.tool_limit = QSpinBox()
         self.tool_limit.setRange(1, 4)
         self.tool_limit.setToolTip("От 1 до 4 инструментов. По умолчанию 3.")
@@ -395,6 +399,7 @@ class Panel(QMainWindow, UpdatePanel):
         self.tool_verify.setChecked(self.cfg["tool_verify"])
         self.flight_guard.setChecked(self.cfg["flight_guard"])
         layout.addWidget(self.tool_mode)
+        layout.addWidget(self.applied_tools)
         layout.addLayout(row(label("Лимит на запрос"), None, self.tool_limit))
         layout.addWidget(self.tool_verify)
         layout.addWidget(self.flight_guard)
@@ -607,7 +612,19 @@ class Panel(QMainWindow, UpdatePanel):
         self.custom = val
         self.profiles.setCurrentText("Пользовательский")
 
+    def update_tool_mode(self, *args):
+        mode = self.cfg["tool_mode"]
+        changed = self.tool_mode.currentData() != mode
+        self.applied_tools.setText(
+            "Применён: "
+            + b.TOOL_MODES[mode]
+            + (" · нажмите «Применить профиль»" if changed else "")
+        )
+        self.applied_tools.setStyleSheet("color:" + ("#f0bf68" if changed else AQUA))
+
     def apply_profile(self):
+        if self.pending or self.test:
+            return self.warn("Дождитесь окончания запросов.")
         c = self.cfg.copy()
         name = self.profiles.currentText()
         if name == "Пользовательский":
@@ -638,7 +655,8 @@ class Panel(QMainWindow, UpdatePanel):
         self.cfg = c
         if self.s:
             self.s.cfg = c.copy()
-        self.log("Профиль применён · " + name)
+        self.update_tool_mode()
+        self.log("Профиль применён · " + name + " · " + b.TOOL_MODES[c["tool_mode"]])
         self.update_metrics()
 
     def apply(self):
@@ -976,7 +994,13 @@ class Panel(QMainWindow, UpdatePanel):
                     x["code"],
                     f"{x['elapsed']:.2f}",
                     num(x["total"]),
-                    (reports.tool_status(x) if x["calls"] else "")
+                    (
+                        reports.tool_status(x)
+                        if x["calls"]
+                        or x.get("local_control")
+                        or x.get("tool_mode") == "off"
+                        else ""
+                    )
                     or ("Ответ" if x["code"] == 200 else "Ошибка"),
                 )
                 for x in reversed(self.session[-6:])
@@ -1050,7 +1074,7 @@ class Panel(QMainWindow, UpdatePanel):
             )
         self.ctx = (item or {}).get("context_length") or 0
         self.info.setText(
-            f"{m}   /   {state}   /   {self.cfg['profile']}   /   Thinking выкл."
+            f"{m}   /   {state}   /   {self.cfg['profile']}   /   Thinking выкл.   /   Инструменты: {b.TOOL_MODES[self.cfg['tool_mode']]}"
         )
         ctx, mem, gpu, cpu = self.gauges
         total = (

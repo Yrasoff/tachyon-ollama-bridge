@@ -1200,6 +1200,7 @@ def tool_trace(data, known):
     }
     question = ""
     pending, results, flights = {}, {}, []
+    received = set()
     origins = {}
     for m in messages:
         if not isinstance(m, dict):
@@ -1208,6 +1209,7 @@ def tool_trace(data, known):
         if role == "user":
             question = str(m.get("content", "")).split(MARKER, 1)[0]
             origins.clear()
+            received.clear()
             pending.clear()
             results.clear()
             flights.clear()
@@ -1227,6 +1229,7 @@ def tool_trace(data, known):
         if role != "tool" or not isinstance(cid, str) or cid not in pending:
             continue
         name, args = pending.pop(cid)
+        received.add(cid)
         try:
             obj = json.loads(m.get("content"))
         except (ValueError, TypeError, RecursionError):
@@ -1259,7 +1262,13 @@ def tool_trace(data, known):
         results.setdefault(
             name, "нет вызова" if name in offered else "не предложен в запросе"
         )
-    return dict(wanted=wanted, results=results, flights=flights, origins=origins)
+    return dict(
+        wanted=wanted,
+        results=results,
+        flights=flights,
+        origins=origins,
+        received_count=len(received),
+    )
 
 
 def flight_summary(entries, args):
@@ -1293,10 +1302,14 @@ def flight_summary(entries, args):
     ]
 
 
+def successful_tool(status):
+    return status == "ответ получен" or status.startswith("записей · ")
+
+
 def tool_issues(trace):
     for name in trace["wanted"]:
         status = trace["results"][name]
-        if status != "ответ получен" and not status.startswith("записей"):
+        if not successful_tool(status):
             yield f"Инструмент {name} — {status}."
 
 
@@ -1307,8 +1320,22 @@ def tool_status(row):
         )
     if row.get("code") != 200:
         return "Ошибка запроса"
+    if row.get("local_control"):
+        return "Bridge · запрос не выполнен"
     if row.get("returned_tools"):
-        return "Получено ответов: " + str(row["returned_tools"])
+        return (
+            "Получено ответов: "
+            + str(row["returned_tools"])
+            + (
+                f" · без результата: {row['unfulfilled_tools']}"
+                if row.get("unfulfilled_tools")
+                else ""
+            )
+        )
+    if row.get("tool_mode") == "off":
+        return "Инструменты отключены · анализ снимка"
+    if row.get("unfulfilled_tools"):
+        return "Без результата: " + str(row["unfulfilled_tools"])
     if row.get("tools"):
         return "Без вызовов" + (
             f" · запрошено пользователем: {row['wanted_count']}"
