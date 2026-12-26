@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.6.3 • Windows"""
+"""Tachyon Ollama Bridge 0.6.4 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -962,7 +962,7 @@ class Panel(QMainWindow, UpdatePanel):
                     num(x["size"]),
                     num(x["extra"]),
                     f"{x['elapsed']:.2f}",
-                    ", ".join(x["calls"]) or "—",
+                    reports.tool_status(x),
                 )
                 for x in reversed(rec[-300:])
             ],

@@ -224,15 +224,26 @@ class Handler(BaseHTTPRequestHandler):
         event = getattr(self.server, "event", lambda *args: None)
         observed = time.time()
         values = {}
+        trace = None
+        hint = ""
         if data:
             if not probe:
                 values = reports.snapshot(data["messages"])
+                if values:
+                    trace = reports.tool_trace(data, KNOWN)
                 if (
                     values
                     and self.request_cfg["assist"]
                     and self.request_cfg["prompt"].strip()
                 ):
-                    data["messages"][0]["content"] += "\n" + reports.GUIDE
+                    if trace["wanted"]:
+                        hint = (
+                            "\nПриоритет у целевого запроса пользователя. Вместо общего обзора в analysis дай результаты по запрошенным проверкам, сохраняя формат JSON Tachyon. "
+                            "Сначала запроси доступные инструменты из вопроса с указанными параметрами. Не повторяй полученные вызовы. "
+                            "Укажи отсутствующие данные и ошибки. Не выдумывай результаты. Запрошены: "
+                            + ", ".join(trace["wanted"])
+                        )
+                    data["messages"][0]["content"] += "\n" + reports.GUIDE + hint
             event("begin", start)
         try:
             status, raw = query(self.path, data, 165)
@@ -252,7 +263,15 @@ class Handler(BaseHTTPRequestHandler):
             cfg = self.request_cfg
             extra = len(cfg["prompt"]) if cfg["assist"] and cfg["prompt"].strip() else 0
             stats, answer = decode(status, raw)
-            if not probe:
+            if trace:
+                stats["wanted_count"] = len(trace["wanted"])
+                stats["returned_tools"] = sum(
+                    v != "нет результата"
+                    and v != "нет вызова"
+                    and v != "не предложен в запросе"
+                    for v in trace["results"].values()
+                )
+            if not probe and not (trace and trace["wanted"]):
                 raw, answer = reports.review(
                     data,
                     raw,
@@ -271,8 +290,11 @@ class Handler(BaseHTTPRequestHandler):
                     scope=self.server.sid,
                     issues=reports.audit(values, answer, raw),
                 )
+                if trace and trace["results"]:
+                    values["tool_trace"] = trace
+                    stats["issues"].extend(reports.tool_issues(trace))
             if values and extra:
-                extra += len(reports.GUIDE) + 1
+                extra += len(reports.GUIDE) + 1 + len(hint)
             stats.update(
                 time=time.time(),
                 elapsed=elapsed,

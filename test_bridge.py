@@ -107,6 +107,26 @@ class Tests(unittest.TestCase):
             )
             self.assertNotIn("PRIVATE", str(events) + str(self.logs))
 
+    def test_targeted_transport(self):
+        events = []
+        self.s.event = lambda k, v: events.append((k, v))
+        self.s.cfg.update(assist=True, prompt="## 1. Общее состояние", repair=True)
+        self.data["messages"].append(
+            dict(
+                role="user",
+                content="Запрос: Вызови get_flight_failures\n"
+                + b.reports.MARKER
+                + '{"telemetry":{},"healthy":true}',
+            )
+        )
+        status, raw = b.query(b.CHAT, self.data, port=b.PORT)
+        self.assertEqual(status, 200)
+        stats = events[-1][1][1]
+        self.assertEqual(stats["wanted_count"], 1)
+        self.assertIn("get_flight_failures", stats["issues"][0])
+        self.assertIn("целевого", self.mock.payload["messages"][0]["content"])
+        self.assertNotIn("retry", stats)
+
     def test_rules(self):
         self.s.cfg.update(assist=True, prompt="Проверка")
         b.query(b.CHAT, self.data, port=b.PORT)
