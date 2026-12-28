@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.8.0 • Windows"""
+"""Tachyon Ollama Bridge 0.9.0 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path

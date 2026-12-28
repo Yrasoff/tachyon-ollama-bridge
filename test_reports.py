@@ -1047,6 +1047,39 @@ class Bridge64(unittest.TestCase):
         self.assertFalse(list(r.tool_issues(self.trace(dict(entries=[])))))
         self.assertFalse(self.trace({}, "Не вызывай get_flight_failures")["wanted"])
 
+    def test_node_distribution(self):
+        entries = ([dict(outbound="node-A", error_kind="timeout")] * 18
+                   + [dict(outbound_tag="node-A", err_class="reset")] * 2
+                   + [dict(outbound="node-B", err_class="other")] * 9)
+        trace = self.trace(dict(entries=entries), "Вызови get_flight_failures limit: 30.", {"limit": 30})
+        md = r.evidence(dict(snapshot=dict(tool_trace=trace)))
+        self.assertIn("| node-A | 20 из 29 | 69,0 % | timeout × 18, reset × 2 |", md)
+        self.assertIn("| node-B | 9 из 29 | 31,0 % |", md)
+        phrase = "Основная масса проблем (20 из 29) сосредоточена на узле node-A."
+        self.assertFalse(list(r.flight_issues(trace, phrase)))
+        for text in (phrase.replace("20", "21"), "Узел `node-A` — 20 из 30."):
+            issues = list(r.flight_issues(trace, text))
+            self.assertEqual(len(issues), 1)
+            self.assertIn("в выборке 20 из 29", issues[0])
+
+    def test_distribution_unknown_tag(self):
+        entries = [dict(outbound="direct"), dict(error_kind="timeout")]
+        trace = self.trace(dict(entries=entries))
+        md = r.evidence(dict(snapshot=dict(tool_trace=trace)))
+        self.assertIn("| Узел не определён | 1 из 2 | 50,0 % | timeout × 1 |", md)
+        self.assertIn("| direct | 1 из 2 | 50,0 % | без класса × 1 |", md)
+        self.assertFalse(list(r.flight_issues(trace, "Узел direct — 2 из 2")))
+
+    def test_distribution_bounds(self):
+        self.assertFalse(r.flight_distribution([]))
+        trace = self.trace(dict(entries=[dict(outbound="direct")] * 31))
+        md = r.evidence(dict(snapshot=dict(tool_trace=trace)))
+        self.assertIn("Получено записей: 31. Показано: 30.", md)
+        self.assertIn("| direct | 30 из 30 |", md)
+        issues = list(r.flight_issues(trace, "Узел direct — 31 из 31"))
+        self.assertEqual(len(issues), 1)
+        self.assertIn("часть записей", issues[0])
+
     def test_event_attribution(self):
         entries = [
             dict(host="Api.Example.org", outbound_tag="direct", error_kind="timeout", ts=1700000000000),

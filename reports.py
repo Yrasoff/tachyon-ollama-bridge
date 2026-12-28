@@ -2216,6 +2216,58 @@ def flight_summary(batch):
     return [f"{tag} · {host} · {error} · {n}" for (tag, host, error), n in grouped.items()]
 
 
+def flight_groups(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["tag"], Counter())[row["error"]] += 1
+    return groups
+
+
+def flight_distribution(rows):
+    """Use only the displayed sample, including events with missing fields."""
+    if not rows:
+        return []
+    groups = flight_groups(rows)
+    lines = ["### Отказы по узлам", "",
+             "| Узел | Записей | Доля выборки | Классы ошибок |",
+             "| --- | --- | --- | --- |"]
+    for tag, errors in sorted(groups.items(), key=lambda item: -sum(item[1].values())):
+        n = sum(errors.values())
+        share = f"{100 * n / len(rows):.1f}".replace(".", ",")
+        details = ", ".join(f"{card_cell(key or 'без класса')} × {count}"
+                            for key, count in errors.most_common())
+        lines.append(f"| {card_cell(tag or 'Узел не определён')} | {n} из {len(rows)} | {share} % | {details} |")
+    lines += ["", "Доли рассчитаны по показанным записям об отказах. "
+              "Для оценки доли неудачных подключений нужны также успешные попытки за тот же период. "
+              "Тег узла и класс ошибки сами по себе не устанавливают причину сбоя.", "",
+              "### События Flight Recorder", ""]
+    return lines
+
+
+def flight_count_issues(batch, text):
+    # Only explicit sample counts next to a known tag. Never guess a missing tag.
+    groups = flight_groups(batch["rows"])
+    if None in groups or not groups:
+        return
+    number = r"(?<![\d.,/])(\d{1,8})\s+из\s+(\d{1,8})\b"
+    node = r"(?:на\s+)?(?:узле|узел|по узлу|outbound)\s*[:=]?\s*[«\"]?([\w:+-][\w.:+-]{0,99})"
+    patterns = (
+        number + r"\)?\s+(?:(?:отказов|записей|событий|ошибок)\s+)?(?:(?:сосредоточен[аыо]|приходится|приходятся|зафиксирован[аыо])\s+)?" + node,
+        node + r"[»\"]?\s*(?:[—–:-]|\()\s*" + number,
+    )
+    for i, pattern in enumerate(patterns):
+        for match in re.finditer(pattern, text, re.I):
+            tag, n, total = match.groups() if i else (match[3], match[1], match[2])
+            tag = tag.rstrip(".")
+            if tag not in groups:
+                continue
+            actual = sum(groups[tag].values())
+            if (int(n), int(total)) != (actual, batch["total"]):
+                yield (f"Сверьте число записей Flight Recorder для узла {tag} — "
+                       f"в отчёте {n} из {total}, в выборке {actual} из {batch['total']}.")
+                return
+
+
 def flight_evidence(batch):
     rows, requested = batch["rows"], batch["requested"]
     out = ["", "### Flight Recorder · get_flight_failures", "",
@@ -2225,6 +2277,7 @@ def flight_evidence(batch):
         return out + ["Выборка пуста. Это не исключает прошлых отказов или событий вне фильтра.", ""]
     if not rows:
         return out + ["Не удалось распознать записи. Связь с адресами не установлена.", ""]
+    out.extend(flight_distribution(rows))
     linked = sum(bool(r["tag"] and r["host"]) for r in rows)
     out += [f"Узел и адрес указаны вместе в {linked} из {len(rows)} показанных записей. "
             "Прочерк означает отсутствие распознанного значения. Фильтр не подставляется вместо узла.",
@@ -2342,6 +2395,8 @@ def flight_issues(trace, answer):
         if len(batch["rows"]) != batch["total"]:
             yield "Нет данных для полной сверки Flight Recorder — часть записей не показана."
             return
+        if status.startswith("записей · "):
+            yield from flight_count_issues(batch, answer.replace("*", "").replace(chr(96), ""))
     counts = Counter()
     for item in trace["flights"]:
         _, host, error, n = item.split(" · ")

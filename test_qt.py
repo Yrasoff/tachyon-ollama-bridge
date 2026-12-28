@@ -89,7 +89,9 @@ class QtTests(unittest.TestCase):
         )
         view = self.w.answer
         view.show_evidence("\n".join(app.reports.flight_evidence(batch)))
-        table = view.document().rootFrame().childFrames()[0]
+        summary, table = view.document().rootFrame().childFrames()
+        self.assertEqual(summary.cellAt(1, 1).firstCursorPosition().block().text(), "1 из 1")
+        self.assertEqual(summary.cellAt(1, 3).firstCursorPosition().block().text(), "connect_timeout × 1")
         self.assertEqual((table.columns(), table.rows()), (4, 2))
         for column, expected in enumerate(("direct", "host.example:443", "connect_timeout", "2023-11-14 22:13:20")):
             self.assertEqual(table.cellAt(1, column).firstCursorPosition().block().text(), expected)
@@ -495,7 +497,7 @@ class QtTests(unittest.TestCase):
 
     def test_update_retry(self):
         w = self.w
-        info = dict(version="0.8.1", notes="Test", sha="b" * 64, pre=True)
+        info = dict(version="0.9.1", notes="Test", sha="b" * 64, pre=True)
         with patch.object(w, "tray") as tray:
             for _ in range(2):
                 w.update_result(("check", info, None))
@@ -511,10 +513,10 @@ class QtTests(unittest.TestCase):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.8.1", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.9.1", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.8.1", w.available.text())
+        self.assertIn("0.9.1", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])
