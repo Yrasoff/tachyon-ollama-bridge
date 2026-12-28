@@ -1433,6 +1433,90 @@ def category(msg):
     return "Недостаточно оснований"
 
 
+def issue_quotes(row):
+    """Match only a unique sentence that independently triggers the same rule."""
+    answer = row.get("answer", "")
+    issues = set(row.get("issues", []))
+    snap = row.get("snapshot", {})
+    if (not issues or not answer or len(answer) > 16000
+            or row.get("report_format") == "invalid_json" or row.get("service")
+            or len(snap.get("nodes", {})) > 200):
+        return {}
+    # Do not silently select the first hit in a long or ambiguous report.
+    hits = {}
+    heading = ""
+    section = ""
+    fragments = 0
+    for line in answer.splitlines():
+        match = re.match(r"^\s*#{1,6}\s*(\d{1,3})[.)]\s+", line)
+        if match:
+            section = match[1]
+            heading = f"## {section}. Раздел\n"
+            continue
+        if not line.strip():
+            continue
+        for sentence in re.split(r"(?<=[.!?])\s+", line.strip()):
+            fragments += 1
+            if fragments > 80 or len(sentence) > 1200:
+                return {}
+            # No model/API calls. Only re-evaluate the exact visible sentence.
+            found = issues.intersection(audit(snap, heading + sentence, b"{}"))
+            for msg in found:
+                if msg.startswith("Сверьте ") and "источники Tachyon" in msg:
+                    continue
+                blocked = (
+                    msg in hits or len(sentence) > 360
+                    or row.get("origins", {}).get(section) == "Bridge"
+                    or re.search(r"(?i)парол|секрет|токен|password|passwd|secret|bearer|token|api[_ -]?key|private key|://|[A-Za-z0-9_-]{32,}", line)
+                )
+                hits[msg] = None if blocked else (section, sentence)
+    return hits
+
+
+def card_cell(text):
+    # Escape Markdown including table delimiters and links in model output.
+    import html
+    return re.sub(r"([\\|`*_\[\]~!])", r"\\\1", html.escape(text, quote=False))
+
+
+def issue_cards(row):
+    issues = row.get("issues", [])
+    snap = row.get("snapshot", {})
+    quotes = issue_quotes(row)
+    lines = []
+    for i, msg in enumerate(issues, 1):
+        hit = quotes.get(msg)
+        section, quote = hit or ("", "")
+        group = issue_group(msg)
+        title = f"{i}. {group}" + (f" · § {section}" if section else "")
+        lines += ["", f"| {title} | {category(msg)} |", "| --- | --- |"]
+        if quote:
+            lines.append(f"| Фраза из отчёта | {card_cell(quote)} |")
+        else:
+            lines.append("| Фраза из отчёта | Нет однозначной цитаты для показа. |")
+        if msg.startswith("Flight Recorder") and "recent_flight_failures" in snap:
+            count = snap["recent_flight_failures"]
+            lines.append(f"| Снимок Tachyon | recent_flight_failures = {count} записей об отказах. |")
+        elif ("core_fd_open" in msg or msg.startswith("Небольшая разница FD")) and "core_fd_open" in snap:
+            lines.append(f"| Снимок Tachyon | core_fd_open = {snap['core_fd_open']} |")
+        elif msg.startswith(("Счётчики outbound", "Заявление о нулевых dial", "Нет данных для однозначной проверки dial_")):
+            nodes = snap.get("nodes", {})
+            zeros = sum(counter(g, "dial_ok") == counter(g, "dial_fail") == 0 for g in nodes.values())
+            if nodes:
+                lines.append(f"| Снимок Tachyon | outbound_health · 0/0 у {zeros} из {len(nodes)} узлов. |")
+        lines.append(f"| Основание | {card_cell(msg)} |")
+        if group == "Справочно":
+            lines.append("| Что проверить | При следующем замере сравните динамику FD с лимитом. |")
+        elif msg.startswith("Flight Recorder"):
+            lines.append("| Что проверить | Сопоставьте время и адрес отказов с жалобами клиентов. |")
+        elif group == "Нет данных":
+            lines.append("| Что проверить | Уточните источник, узел и период наблюдения. |")
+        elif msg.startswith(("Счётчики outbound", "Заявление о нулевых dial")):
+            lines.append("| Что проверить | Сравните счётчики конкретного узла в двух снимках. |")
+        lines.append("")
+    return lines
+
+
 def evidence(row, before=None, history=()):
     s = row.get("snapshot", {})
     out = ["## Сверка с Tachyon", verdict(row), ""]
@@ -1453,8 +1537,7 @@ def evidence(row, before=None, history=()):
         )
     if row.get("guard"):
         out.append("**Контроль дополнения** · " + row["guard"] + "\n")
-    for i, v in enumerate(row.get("issues", []), 1):
-        out.append(f"{i}. **{category(v)}** · {v}")
+    out.extend(issue_cards(row))
     out += [
         "",
         f"Доступно {sum(k in s for k in CHECKS)}/4 основных статусов. Проверка по правилам может пропускать ошибки.",

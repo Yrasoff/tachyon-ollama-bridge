@@ -303,9 +303,15 @@ class MarkdownView(QTextEdit):
         self.show_markdown(source)
         for table in self.document().rootFrame().childFrames():
             if isinstance(table, QTextTable):
+                heading = table.cellAt(0, 0).firstCursorPosition().block().text()
+                group = heading.partition(". ")[2].split(" · ")[0]
+                tint = {"Расхождения": "#542934", "Проверить": "#544125",
+                        "Справочно": "#223d53", "Нет данных": "#33404c"}.get(group)
                 fmt = table.format()
                 fmt.setWidth(QTextLength(QTextLength.PercentageLength, 98))
                 widths = {2: [55, 45], 4: [34, 23, 23, 20]}.get(table.columns())
+                if tint and table.columns() == 2:
+                    widths = [28, 72]
                 if widths:
                     fmt.setColumnWidthConstraints(
                         [QTextLength(QTextLength.PercentageLength, n) for n in widths]
@@ -318,7 +324,7 @@ class MarkdownView(QTextEdit):
                 for col in range(table.columns()):
                     cell = table.cellAt(0, col)
                     fmt = cell.format()
-                    fmt.setBackground(QColor("#283840"))
+                    fmt.setBackground(QColor(tint or "#283840"))
                     cell.setFormat(fmt)
                 for i in range(1, table.rows()):
                     for j in range(1, table.columns()):

@@ -20,6 +20,40 @@ def response(content, reason="stop", **kw):
 
 
 class ReportTests(unittest.TestCase):
+    def test_issue_cards_quote(self):
+        snap = dict(recent_flight_failures=20)
+        phrase = "Flight Recorder: это исторические данные."
+        answer = "## 3. Предупреждения\n" + phrase + " Ещё одно предложение."
+        issues = r.audit(snap, answer, b"{}")
+        row = dict(snapshot=snap, answer=answer, issues=issues)
+        result = r.evidence(row)
+        self.assertIn("Проверить · § 3", result)
+        self.assertIn("Фраза из отчёта | " + phrase, result)
+        self.assertIn("recent_flight_failures = 20", result)
+        self.assertNotIn("Ещё одно предложение", result)
+        self.assertEqual(len(row["issues"]), 1)
+        self.assertNotIn("Фраза из отчёта", r.evidence(dict(row, issues=[])))
+
+    def test_issue_cards_without_reliable_quote(self):
+        snap = dict(recent_flight_failures=20)
+        phrase = "Flight Recorder: это исторические данные."
+        issues = r.audit(snap, phrase, b"{}")
+        for text in ("", phrase + " " + phrase, "Пароль: xyz. " + phrase,
+                     "## 7. Итог\n" + phrase, "Другой текст."):
+            result = r.evidence(dict(snapshot=snap, answer=text, issues=issues,
+                                     origins={"7": "Bridge"}))
+            self.assertIn("Нет однозначной цитаты", result)
+            self.assertNotIn("xyz", result)
+            self.assertNotIn(phrase, result)
+
+    def test_issue_cards_markdown(self):
+        self.assertEqual(r.card_cell("a|b <img>"), r"a\|b &lt;img&gt;")
+        s = dict(core_fd_open=49, core_fd_limit=65535)
+        text = "## 4. Ресурсы\nFD 51/65535."
+        result = r.evidence(dict(snapshot=s, answer=text, issues=r.audit(s, text, b"{}")))
+        self.assertIn("Справочно · § 4", result)
+        self.assertIn("core_fd_open = 49", result)
+
     def test_outbound_summary_without_tag(self):
         values = dict(nodes=dict(sample=dict(telemetry=dict(dial_ok=75, dial_fail=0))),
                       recent_flight_failures=20)

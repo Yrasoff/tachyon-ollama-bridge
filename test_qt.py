@@ -82,6 +82,18 @@ class QtTests(unittest.TestCase):
         self.assertIn("Компактный", w.hist.item(0, 7).text())
         self.assertEqual(w.hist.item(1, 7).text(), "—")
 
+    def test_quote_card_rendering(self):
+        w = self.w
+        s = dict(recent_flight_failures=20)
+        answer = "## 3. Проверка\nFlight Recorder: это исторические данные."
+        row = dict(snapshot=s, answer=answer, issues=app.reports.audit(s, answer, b"{}"))
+        w.answer.show_evidence(app.reports.evidence(row))
+        table = w.answer.document().rootFrame().childFrames()[0]
+        self.assertEqual(table.columns(), 2)
+        self.assertEqual(table.cellAt(0, 0).format().background().color().name(), "#544125")
+        self.assertIn("это исторические данные", w.answer.toPlainText())
+        self.assertIn("Что проверить", w.answer.source)
+
     def test_summary62(self):
         w = self.w
         s = {k: True for k in app.reports.CHECKS}
