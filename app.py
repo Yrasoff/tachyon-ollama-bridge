@@ -301,25 +301,31 @@ class Panel(QMainWindow, UpdatePanel):
                 "Вход",
                 "Выход",
                 "Всего",
-                "Байты",
+                "Tachyon, Б",
                 "Доп. симв.",
                 "Сек.",
                 "Инструменты",
                 "Контекст",
+                "Ollama до, Б",
+                "Ollama после, Б",
             ]
         )
         self.table.horizontalHeader().setSectionResizeMode(8, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(
             9, QHeaderView.ResizeToContents
         )
+        for col in (10, 11):
+            self.table.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeToContents
+            )
         self.table.setMinimumHeight(195)
         v.addWidget(self.table, 2)
-        v.addWidget(
-            label(
-                "Статистика за запуск. Проверка модели отмечается как тест и исключается из итогов.",
-                "sub",
-            )
+        note = label(
+            "Статистика за запуск. Tachyon — входящий HTTP JSON; Ollama до/после — байты основного запроса до/после оптимизации. Процент — экономия байтов. Тест модели исключён из итогов.",
+            "sub",
         )
+        note.setWordWrap(True)
+        v.addWidget(note)
 
     def journal(self, v):
         self.filter = QComboBox()
@@ -356,7 +362,20 @@ class Panel(QMainWindow, UpdatePanel):
 
     def history(self, v):
         self.hist = table(
-            ["Дата", "HTTP", "Токены", "Отчёт", "Разделы", "Профиль", "Модель"]
+            [
+                "Дата",
+                "HTTP",
+                "Токены",
+                "Отчёт",
+                "Разделы",
+                "Профиль",
+                "Модель",
+                "Контекст",
+            ]
+        )
+        self.hist.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
+        self.hist.horizontalHeader().setSectionResizeMode(
+            7, QHeaderView.ResizeToContents
         )
         self.hist.setSelectionMode(QAbstractItemView.ExtendedSelection)
         v.addWidget(self.hist, 1)
@@ -371,7 +390,7 @@ class Panel(QMainWindow, UpdatePanel):
             )
         )
         n = label(
-            "Повторная проверка использует применённый шаблон без обращения к Ollama. Для сравнения выделите два отчёта с Ctrl. «Память» означает, что текст доступен только до выхода. Сохранение на диск настраивается отдельно.",
+            "Повторная проверка использует применённый шаблон без обращения к Ollama. Для сравнения выделите два отчёта с Ctrl. «Память» означает, что текст доступен только до выхода. Сохранение на диск настраивается отдельно. Контекст: режим и экономия байтов.",
             "sub",
         )
         n.setWordWrap(True)
@@ -1082,6 +1101,8 @@ class Panel(QMainWindow, UpdatePanel):
                     f"{x['elapsed']:.2f}",
                     reports.tool_status(x),
                     reports.context_status(x),
+                    num(x.get("context_bytes_before")),
+                    num(x.get("sent_size")),
                 )
                 for x in reversed(self.session[-300:])
             ],
@@ -1102,6 +1123,7 @@ class Panel(QMainWindow, UpdatePanel):
                     reports.quality(x),
                     x["profile"],
                     x["model"],
+                    reports.context_status(x),
                 )
             )
         fill(self.hist, items)

@@ -20,6 +20,118 @@ def response(content, reason="stop", **kw):
 
 
 class ReportTests(unittest.TestCase):
+    def test_inline_sections_and_known_aliases(self):
+        titles = dict(T, **{"1": "Состояние системы", "7": "Заключение"})
+        text = "\n".join(f"**{n}. {title}:** Данные {n}" for n, title in titles.items())
+        self.assertEqual(self.run_review(text)[1], text)
+        self.assertEqual(r.quality(self.stats), "7/7")
+        self.ask.assert_not_called()
+        parts, _ = r.scan(text, T)
+        self.assertEqual(parts[0][2], ["Данные 1"])
+        self.assertEqual(parts[-1][2], ["Данные 7"])
+        wrong = "1. Состояние системы: ОК\n2. Ресурсы: ОК\n3. DNS: ОК\n4. Firewall: ОК\n5. Узлы: ОК\n6. Исторические инциденты: ОК\n7. Аномалии: ОК\n8. Flight Recorder: ОК"
+        check = r.inspect_report(T, wrong)
+        self.assertEqual(len(check["missing"]), 6)
+        self.assertNotEqual(r.quality(check), "7/7")
+        self.assertTrue(r.structural(check))
+        self.assertTrue(check["ambiguous_outline"])
+        self.assertEqual(self.run_review(wrong)[1], wrong)
+        self.ask.assert_not_called()
+
+    def test_inline_missing_repair(self):
+        text = "\n".join(
+            f"{n}. {title} — Данные {n}" for n, title in T.items() if n != "7"
+        )
+        _, fixed = self.run_review(text)
+        self.assertTrue(fixed.startswith(text))
+        self.assertIn("6/7 → 7/7", r.quality(self.stats))
+
+    def test_reports_from_real_trial(self):
+        values = dict(
+            healthy=True,
+            dns_healthy=True,
+            wan_healthy=True,
+            core_running=True,
+            recent_flight_failures=20,
+            nodes={
+                "direct": {"telemetry": dict(dial_ok=17, dial_fail=2)},
+                "idle": {"telemetry": dict(dial_ok=0, dial_fail=0)},
+            },
+        )
+
+        def issues(text):
+            return r.audit(values, text, b"{}")
+
+        # A global zero with an explicit, correct exception is not a direct=0 assertion.
+        for text in (
+            "dial_fail=0 для всех тегов (кроме direct с 2 историческими отказами).",
+            "Все узлы: dial_fail=0, кроме direct: dial_fail=2.",
+        ):
+            self.assertFalse(
+                any("всех узлов" in v or "Сверьте direct" in v for v in issues(text))
+            )
+        for text in (
+            "Узлы (outbounds): текущие dial_fail=0 для всех тегов.",
+            "Счётчики ошибок (dial_fail) равны нулю для всех тегов.",
+        ):
+            self.assertTrue(
+                any("всех узлов" in v and "direct" in v for v in issues(text))
+            )
+        self.assertTrue(
+            any(
+                "Активность узлов" in v
+                for v in issues("Из 60 активных узлов все функционируют корректно.")
+            )
+        )
+        self.assertTrue(
+            any(
+                "Доля отказов" in v
+                for v in issues("direct показывает 2 отказа из 17 успешных.")
+            )
+        )
+        self.assertFalse(
+            any(
+                "всех узлов" in v
+                for v in issues("Для всех узлов: dial_fail=2, dial_ok=0.")
+            )
+        )
+        self.assertTrue(
+            any(
+                "Нет данных" in v
+                for v in r.audit({}, "dial_fail=0 для всех тегов.", b"{}")
+            )
+        )
+        text = (
+            "Гипотеза о нестабильности окружения с BusyBox имеет высокую уверенность (92%) на основе истории инцидентов. "
+            "Если будут зафиксированы повторные перезаписи, следует рассмотреть замену BusyBox на стабильную версию. "
+            "Flight Recorder: последние неудавшиеся сессии (20 записей) не содержат активных ошибок."
+        )
+        found = issues(text)
+        for keyword in (
+            "Численная уверенность",
+            "История инцидентов",
+            "Системные пакеты",
+            "Flight Recorder",
+        ):
+            self.assertTrue(any(keyword in v for v in found), (keyword, found))
+        self.assertTrue(
+            any("Численная уверенность" in v for v in issues("Уверенность 92.5%."))
+        )
+        self.assertFalse(
+            issues(
+                "BusyBox ранее был заменён. Не следует заменять BusyBox. По текущему снимку причина не установлена. Нагрузка GPU 92%."
+            )
+        )
+        self.assertTrue(
+            any(
+                "Системные пакеты" in v
+                for v in issues("Выполните ln -sf /usr/libexec/ip-full /sbin/ip.")
+            )
+        )
+        self.assertTrue(
+            any("Системные пакеты" in v for v in issues("Удалите пакет busybox."))
+        )
+
     def test_context_modes_and_raw_evidence(self):
         inactive = [
             dict(

@@ -50,6 +50,38 @@ class QtTests(unittest.TestCase):
         self.assertIn("33%", w.context_transfer.text())
         self.assertIn("30.0", w.context_speed.text())
 
+    def test_statistics_and_history_context_columns(self):
+        w = self.w
+        request = dict(
+            time=0,
+            code=200,
+            inp=15069,
+            out=591,
+            total=15660,
+            elapsed=26.02,
+            size=76381,
+            extra=3651,
+            calls=[],
+            model=w.cfg["model"],
+            profile="P",
+            context_mode="compact",
+            context_bytes_before=83145,
+            sent_size=58350,
+        )
+        legacy = dict(request)
+        for k in ("context_mode", "context_bytes_before", "sent_size"):
+            legacy.pop(k)
+        w.session = [legacy, request]
+        w.rows = [legacy, request]
+        w.refresh()
+        self.assertEqual(w.table.horizontalHeaderItem(5).text(), "Tachyon, Б")
+        self.assertEqual(w.table.item(0, 5).text(), "76 381")
+        self.assertEqual(w.table.item(0, 10).text(), "83 145")
+        self.assertEqual(w.table.item(0, 11).text(), "58 350")
+        self.assertEqual(w.table.item(1, 10).text(), "—")
+        self.assertIn("Компактный", w.hist.item(0, 7).text())
+        self.assertEqual(w.hist.item(1, 7).text(), "—")
+
     def test_summary62(self):
         w = self.w
         s = {k: True for k in app.reports.CHECKS}

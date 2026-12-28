@@ -63,6 +63,34 @@ class Tests(unittest.TestCase):
             model=b.DEFAULT["model"], messages=[dict(role="system", content="SECRET")]
         )
 
+    def test_diagnostic_format_hint(self):
+        import storage
+
+        self.s.cfg.update(
+            assist=True,
+            prompt=storage.PROFILES["Системный администратор"],
+            check_sections=True,
+        )
+        self.data["messages"].append(
+            dict(
+                role="user",
+                content="Запрос: Диагностика\n"
+                + b.reports.MARKER
+                + json.dumps(dict(healthy=True, telemetry=dict(dns_healthy=True))),
+            )
+        )
+        self.assertEqual(b.query(b.CHAT, self.data, port=b.PORT)[0], 200)
+        system = self.mock.payload["messages"][0]["content"]
+        self.assertIn("Не заменяй их списком показателей", system)
+        self.assertIn("## 7. Итоговое заключение", system)
+        self.assertIn("проценты уверенности", system)
+        self.s.cfg["check_sections"] = False
+        self.assertEqual(b.query(b.CHAT, self.data, port=b.PORT)[0], 200)
+        self.assertNotIn(
+            "Не заменяй их списком показателей",
+            self.mock.payload["messages"][0]["content"],
+        )
+
     def test_context_metadata_and_estimate(self):
         self.assertEqual(
             b.model_context(

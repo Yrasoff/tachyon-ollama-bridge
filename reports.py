@@ -21,8 +21,32 @@ def signature(expected):
     return hashlib.sha256(json.dumps(list(expected.items())).encode()).hexdigest()
 
 
-def scan(text, expected=None):
-    """Plain list items are headings only when both number and title match."""
+# Only these narrowly scoped title equivalents are recognized; arbitrary
+# numbered lists are not silently reclassified as a complete report.
+TITLE_ALIASES = {
+    "общее состояние системы": ("состояние системы", "общее состояние"),
+    "критические проблемы": ("критические неисправности", "критические сбои"),
+    "состояние компонентов": ("состояние подсистем",),
+    "возможные причины": ("гипотезы о причинах", "возможные причины проблем"),
+    "рекомендации": ("рекомендации и проверки",),
+    "итоговое заключение": ("итог", "заключение", "итоговый вывод", "вывод"),
+}
+
+
+def match_title(text, expected):
+    titles = (norm(expected), *TITLE_ALIASES.get(norm(expected), ()))
+    if norm(text) in titles:
+        return expected, ""
+    # Recognize the title followed by an inline paragraph, not a title
+    # inferred from the paragraph's meaning.
+    for m in re.finditer(r"[:：]|\s+[—–]\s+", text):
+        if norm(text[: m.start()]) in titles:
+            return expected, text[m.end() :].strip()
+    return None, ""
+
+
+def scan(text, expected=None, foreign_outline=None):
+    """Recognize exact/known equivalent titles, including inline bodies."""
     found, indices = [], []
     fence = None
     for i, line in enumerate(text.splitlines()):
@@ -40,16 +64,39 @@ def scan(text, expected=None):
         if m:
             marker, n, title = m.groups()
             title = clean(title)
-            if title and (
-                marker
-                or (expected and n in expected and norm(title) == norm(expected[n]))
-            ):
-                found.append([n, title, []])
+            body = ""
+            matched = None
+            if expected and n in expected:
+                matched, body = match_title(title, expected[n])
+            if matched or (title and marker):
+                found.append([n, matched or title, [body] if body else []])
                 indices.append(i)
                 continue
+            if (
+                foreign_outline is not None
+                and not matched
+                and not marker
+                and original == original.lstrip()
+            ):
+                # Top-level numbered "Title: paragraph" entries can form an
+                # alternate outline, as opposed to a single missing section.
+                if re.match(r"[^:：]{1,100}[:：]\s*\S", title):
+                    foreign_outline.append(n)
         if found and line.strip("-* _#"):
             found[-1][2].append(original)
     return found, indices
+
+
+def format_guide(expected):
+    if not expected:
+        return ""
+    return (
+        "\nВ финальном поле analysis (не меняй JSON Tachyon) используй ровно эти "
+        "пронумерованные заголовки Markdown, каждый на отдельной строке, в этом порядке. "
+        "Не заменяй их списком показателей и не добавляй других нумерованных разделов. "
+        "В каждом разделе напиши данные либо явно укажи, что их недостаточно.\n"
+        + "\n".join(f"## {n}. {title}" for n, title in expected.items())
+    )
 
 
 def template(prompt):
@@ -60,7 +107,8 @@ def template(prompt):
 
 
 def inspect_report(expected, answer):
-    parts, _ = scan(answer, expected)
+    foreign = []
+    parts, _ = scan(answer, expected, foreign)
     numbers = [n for n, _, _ in parts]
     counts = Counter(numbers)
     valid = {
@@ -85,6 +133,7 @@ def inspect_report(expected, answer):
         unexpected=[n for n in counts if n not in expected],
         unordered=seen != [n for n in expected if n in counts],
         unrecognized=not parts,
+        ambiguous_outline=len(parts) <= 2 and len(set(foreign)) >= 3,
         template_id=signature(expected),
     )
 
@@ -92,7 +141,14 @@ def inspect_report(expected, answer):
 def structural(s):
     return any(
         s.get(k)
-        for k in ("wrong", "duplicates", "unexpected", "unordered", "unrecognized")
+        for k in (
+            "wrong",
+            "duplicates",
+            "unexpected",
+            "unordered",
+            "unrecognized",
+            "ambiguous_outline",
+        )
     )
 
 
@@ -168,7 +224,15 @@ def conflict(prior, addition, values, cfg):
         ):
             return "не учтён сбой"
         if any(
-            x.startswith(("В тексте ", "Сверьте "))
+            x.startswith(
+                (
+                    "В тексте ",
+                    "Сверьте ",
+                    "Заявление об отсутствии ошибок",
+                    "Численная уверенность",
+                    "Системные пакеты и ссылки",
+                )
+            )
             for x in audit(values, addition, b"{}")
         ):
             return "расхождение со снимком"
@@ -369,6 +433,8 @@ def quality(s):
     out = f"{n-len(s['missing'])}/{n}"
     if s.get("before"):
         out = f"{n-len(s['before'])}/{n} → " + out
+    if s.get("ambiguous_outline"):
+        return out + " · другой формат списка, сохранён исходный отчёт"
     if s.get("unrecognized"):
         return out + " · заголовки не распознаны"
     for key, label in (
@@ -398,7 +464,11 @@ GUIDE = (
     "Пиши по-русски. Не приписывай все ошибки узла одному хосту. Таймаут не доказывает неисправность пула. "
     "Разделяй текущие пробы и историю. Не выводи период, процент или причину из числа ошибок без соответствующих данных. "
     "При успешных пробах и одних исторических ошибках предложи повторное измерение, без смены DNS, очистки кэша и изменения маршрутов. "
-    "Не считай suppressed доказательством отказа. Счётчики hs_wins, fails и plain_seg_fails desync не доказывают критический отказ без свежих проверок. Если причина не установлена, прямо скажи об этом."
+    "Не считай suppressed доказательством отказа. Счётчики hs_wins, fails и plain_seg_fails desync не доказывают критический отказ без свежих проверок. "
+    "Нулевые dial_ok/dial_fail означают только отсутствие учтённых попыток, не доступность узла; при обобщении отдельно укажи исключения с ненулевым dial_fail. "
+    "Количество записей Flight Recorder не устанавливает их возраст. История инцидентов не подтверждает текущую первопричину. "
+    "Не указывай проценты уверенности без метода расчёта. Не рекомендуй замену BusyBox, удаление пакетов или изменение /sbin/ip на основании одной истории. "
+    "Если причина не установлена, прямо скажи об этом."
 )
 CONTEXT_MODES = {
     "full": "Полный",
@@ -803,7 +873,7 @@ def action_requested(clause, pattern):
     if not re.search(pattern, clause):
         return False
     if re.search(
-        r"\bне (?:выполня\w*|использ\w*|применя\w*|нуж\w*|следует|рекоменду\w*|треб\w*|очищ\w*|переключ\w*|меня\w*|надо|стоит|очистить|переключить|предлага\w*)|без изменени|нет необходимости",
+        r"\bне (?:выполня\w*|использ\w*|применя\w*|нуж\w*|следует|рекоменду\w*|треб\w*|очищ\w*|переключ\w*|меня\w*|замен\w*|удал\w*|переустан\w*|надо|стоит|очистить|переключить|предлага\w*)|без изменени|нет необходимости",
         clause,
     ):
         return False
@@ -907,6 +977,47 @@ def audit(values, answer, raw):
     ):
         issues.append("Общий статус штатный. Уточните основание для вмешательства.")
     parts = clauses(text)
+    for part in re.split(r"[!?;\n]+|\.(?=\s|$)", text):
+        if (
+            re.search(r"уверенност|вероятност", part)
+            and re.search(r"(?<![\d.])(?:100|[1-9]?\d)(?:[.,]\d+)?\s*%", part)
+            and not re.search(
+                r"не (?:обоснован|рассчитан|измерен)|нет оснований|нельзя (?:оценить|рассчитать)",
+                part,
+            )
+        ):
+            issues.append(
+                "Численная уверенность ИИ — проверьте метод расчёта; проценты гипотезы не являются измеренной метрикой."
+            )
+            break
+    if values.get("recent_flight_failures", 0) > 0 and any(
+        re.search(
+            r"flight recorder|recent_flight_failures|неудавши\w+ сесси|неудачн\w+ сесси",
+            part,
+        )
+        and re.search(
+            r"не содержат активн|все .{0,50}историческ|это исторические данные|только историческ|давно (?:произошли|зафиксирован)",
+            part,
+        )
+        for part in parts
+    ):
+        issues.append(
+            "Flight Recorder: число записей не устанавливает их возраст и влияние на клиентов. Запросите свежие события и время отказов."
+        )
+    if any(
+        re.search(r"истори\w+ инцидент|на основе истории|прошл\w+ инцидент", part)
+        and re.search(r"причин|нестабильност|гипотез|вызван", part)
+        and re.search(r"высок\w+ уверенн|подтвержден|доказан", part)
+        and not re.search(r"не (?:подтверж|доказ|установ)|нет оснований", part)
+        for part in parts
+    ):
+        issues.append(
+            "История инцидентов — проверьте свежие данные: прошлое событие не подтверждает текущую первопричину."
+        )
+    if re.search(r"\b\d+\s+отказ\w*\s+из\s+\d+\s+успешн", text):
+        issues.append(
+            "Доля отказов: число успешных соединений не является общим числом попыток."
+        )
     for title, ids, pattern in [
         (
             "Смена DNS",
@@ -917,6 +1028,11 @@ def audit(values, answer, raw):
             "Очистка DNS",
             ("flush_core_dns", "clear_dns_cache"),
             r"flush_core_dns|clear_dns_cache|очи(?:стить|стк[ауи]|стите) (?:dns[- ]?)?к[еэ]ш",
+        ),
+        (
+            "Системные пакеты и ссылки",
+            (),
+            r"(?:замен\w*|удал\w*|переустанов\w*|обнов\w*)\s+(?:пакет\w*\s+)?busybox|apk\s+(?:del|fix|add|upgrade)\b.{0,80}\bbusybox\b|(?:замен\w*|удал\w*|измен\w*|переназнач\w*|смен\w*)\s+(?:ссылк\w*\s+)?/sbin/ip|\b(?:ln|rm)\b.{0,80}/sbin/ip",
         ),
         (
             "Изменение маршрутов",
@@ -1090,7 +1206,13 @@ def category(msg):
     if msg.startswith("Проверьте язык"):
         return "Язык отчёта"
     if msg.startswith(
-        ("Сброс пула", "Смена DNS", "Очистка DNS", "Изменение маршрутов")
+        (
+            "Сброс пула",
+            "Смена DNS",
+            "Очистка DNS",
+            "Изменение маршрутов",
+            "Системные пакеты",
+        )
     ):
         return "Проверка действия"
     if msg.startswith("Нет данных"):
@@ -1384,25 +1506,84 @@ def review_nodes(values, text, action_ids, where):
             for k in ("dial_fail", "dial_ok")
         ):
             yield f"Сверьте {tag} — источники Tachyon дают разные значения. Прирост не рассчитан."
+    # Universal zero-failure claims are about the whole set, not whichever
+    # single tag happens to be mentioned in an exception in the same sentence.
+    positive = {
+        tag for tag, group in nodes.items() if (counter(group, "dial_fail") or 0) > 0
+    }
+    zero_attempts = {
+        tag
+        for tag, group in nodes.items()
+        if counter(group, "dial_ok") == 0 and counter(group, "dial_fail") == 0
+    }
     for line in re.split(r"[\n;!?]+|\.(?=\s|$)", text):
         matches = re.findall(r"\b(dial_fail|dial_ok)\s*[:=]\s*(\d{1,20})\b", line)
-        if not matches:
-            continue
         tags = [
             t
             for t in nodes
             if re.search(r"(?<![\w-])" + re.escape(t.casefold()) + r"(?![\w-])", line)
         ]
-        if not tags and re.search(r"\bвсе\b.{0,30}\bузл", line):
-            if (
-                "остальн" not in line
-                and ("dial_fail", "0") in matches
-                and any(
-                    (counter(group, "dial_fail") or 0) > 0 for group in nodes.values()
+        universal = re.search(
+            r"\bвсе(?:х|ми|м)?\b.{0,50}\b(?:узл\w*|тег\w*|outbounds?)\b|\bпо всем (?:узлам|тегам)\b",
+            line,
+        )
+        zero_fail = (
+            ("dial_fail", "0") in matches
+            or bool(
+                re.search(
+                    r"\bdial_fail\b[) ]*\s*(?:(?:равн\w*|составля\w*|[:=])\s*)?(?:нул\w*|0\b)",
+                    line,
                 )
+            )
+            or bool(
+                re.search(r"\bdial_ok\s*/\s*dial_fail\b[^.;]{0,80}?\b0\s*/\s*0\b", line)
+            )
+            or bool(
+                re.search(
+                    r"(?:счетчик\w* )?отказ\w*.{0,25}(?:равн\w* нул\w*|нулев\w*|отсутству\w*)",
+                    line,
+                )
+            )
+        )
+        if zero_attempts and re.search(
+            r"\b(?:все\s+(?:\d+\s+)?(?:узл\w*|тег\w*)\s+активн\w*|(?:из\s+)?\d+\s+активн\w+\s+узл\w*)",
+            line,
+        ):
+            yield f"Активность узлов: у {len(zero_attempts)} узлов в снимке dial_ok/dial_fail=0/0. Эти счётчики не доказывают, что все узлы активны или доступны."
+        if universal and zero_fail:
+            exception = re.search(r"\b(?:кроме|за исключением|исключая)\b(.+)", line)
+            excluded = set()
+            if exception:
+                # The explicit exception must name the tag, not merely say
+                # that exceptions exist. Do not compare the global zero to it.
+                excluded = {
+                    t
+                    for t in tags
+                    if re.search(
+                        r"(?<![\w-])" + re.escape(t.casefold()) + r"(?![\w-])",
+                        exception[1],
+                    )
+                }
+            if positive - excluded and "остальн" not in line:
+                yield "Заявление об отсутствии ошибок у всех узлов противоречит счётчикам отдельных узлов: " + ", ".join(
+                    sorted(positive - excluded)[:6]
+                ) + "."
+            if not nodes or any(
+                counter(group, "dial_fail") is None
+                for tag, group in nodes.items()
+                if tag not in excluded
             ):
-                yield "Заявление об отсутствии ошибок у всех узлов противоречит счётчикам отдельных узлов."
-            continue
+                yield "Нет данных для однозначной проверки нулевых счётчиков всех узлов."
+            if exception:
+                # Explicit values in the exception are still independently
+                # checkable; the preceding global values are not tag-specific.
+                line = exception[1]
+                matches = re.findall(
+                    r"\b(dial_fail|dial_ok)\s*[:=]\s*(\d{1,20})\b", line
+                )
+                tags = [t for t in tags if t in excluded]
+            else:
+                continue
         for k, token in matches:
             value = counter(nodes[tags[0]], k) if len(tags) == 1 else None
             if value is None:

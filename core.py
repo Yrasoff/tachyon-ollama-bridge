@@ -363,6 +363,10 @@ class Handler(BaseHTTPRequestHandler):
                             "Укажи отсутствующие данные и ошибки. Не выдумывай результаты. Запрошены: "
                             + ", ".join(trace["wanted"])
                         )
+                    elif self.request_cfg.get("check_sections", True):
+                        hint = reports.format_guide(
+                            reports.template(self.request_cfg["prompt"])
+                        )
                     data["messages"][0]["content"] += "\n" + reports.GUIDE + hint
                     guide_added = True
                 if (
