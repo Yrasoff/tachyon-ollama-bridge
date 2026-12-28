@@ -350,6 +350,39 @@ class Tests(unittest.TestCase):
         self.assertEqual(status, 200)
         return json.loads(raw)["choices"][0]["message"], self.events[-1][1][1]
 
+    def test_flight_unfiltered_instructions(self):
+        name = "get_flight_failures"
+        self.tool_request(
+            "Вызови get_flight_failures с параметром limit: 30.\n\n"
+            "Не применяй фильтр outbound.\n\n"
+            "Покажи все полученные записи в виде таблицы с полями: время события, outbound, адрес назначения, класс ошибки.\n\n"
+            "Отсутствующие значения не придумывай. Не выполняй дополнительные вызовы инструментов и не предлагай изменения конфигурации.",
+            [name],
+        )
+        msg, stats = self.send_step()
+        self.assertTrue(stats["service"])
+        call, = msg["tool_calls"]
+        self.assertEqual(call["function"]["name"], name)
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"limit": 30})
+        self.data["messages"] += [
+            msg, dict(role="tool", tool_call_id=call["id"],
+                      content='{"entries":[{"outbound":"other","domain":"example.org"}]}'),
+        ]
+        msg, stats = self.send_step()
+        self.assertFalse(stats["service"])
+        self.assertIn("example.org", b.reports.evidence(stats))
+        self.assertNotIn("tools", self.mock.payload)
+
+    def test_flight_single_parameter_validation(self):
+        name = "get_flight_failures"
+        for tail in ("limit: 30.", "с параметром: limit=30."):
+            self.assertEqual(b.command_args("Вызови " + name + " " + tail, name), {"limit": 30})
+        schema = {"type": "object", "properties": {"limit": {"type": "integer"}}}
+        self.assertTrue(b.valid_args(name, {"limit": 30}, schema))
+        for tail in ("", "limit:", "limit: 30, limit: 5", "limit: 999", "unknown: 1"):
+            args = b.command_args("Вызови " + name + " с параметром " + tail, name)
+            self.assertFalse(b.valid_args(name, args, schema), tail)
+
     def test_explicit_roundtrip(self):
         name = "get_flight_failures"
         self.tool_request(

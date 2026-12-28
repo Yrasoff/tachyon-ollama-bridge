@@ -881,7 +881,14 @@ def command_args(question, name):
             match = re.fullmatch(re.escape(name) + r"\b(.*)", token.strip())
             if not match:
                 continue
-            tail = re.sub(r"(?i)^\s*(?:с параметрами\s*)?:?\s*", "", match[1])
+            tail = match[1].strip()
+            prefix = re.match(r"(?i)^с\s+параметр(?:ом|ами)\b\s*:?\s*", tail)
+            if prefix:
+                tail = tail[prefix.end():]
+                if not tail:
+                    return None
+            else:
+                tail = tail.removeprefix(":").strip()
             args = {}
             if tail.startswith("{"):
 
@@ -1005,6 +1012,8 @@ def tool_control_reply(model, trace):
         elif status == "проверьте команду и параметры":
             if name == "get_flight_failures":
                 lines.append("  Допустимый limit: 1–30.")
+                lines.append("  Без фильтра: `Вызови get_flight_failures limit: 30.`")
+                lines.append("  Только direct: `Вызови get_flight_failures outbound: direct, limit: 30.`")
             elif name == "get_recent_logs":
                 lines.append("  Допустимый limit: 1–80.")
             elif name == "explain_route":

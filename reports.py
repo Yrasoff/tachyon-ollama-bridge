@@ -1567,7 +1567,9 @@ def evidence(row, before=None, history=()):
         out += ["", "### Flight Recorder · только число записей", "",
                 f"В снимке {s['recent_flight_failures']} записей. Детали событий не получены. "
                 "Связь с конкретным узлом и адресом не установлена.",
-                "", "Для проверки direct в AI Doctor:", "",
+                "", "Без фильтра outbound в AI Doctor:", "",
+                "    Вызови get_flight_failures limit: 30.", "",
+                "Для проверки direct в AI Doctor:", "",
                 "    Вызови get_flight_failures с параметрами outbound: direct, limit: 30.", ""]
     old = before.get("snapshot", {}) if before else {}
     dns = "dns_upstream_errors"
