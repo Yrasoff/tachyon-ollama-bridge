@@ -442,6 +442,23 @@ class Handler(BaseHTTPRequestHandler):
             cfg = self.request_cfg
             extra = len(cfg["prompt"]) if cfg["assist"] and cfg["prompt"].strip() else 0
             stats, answer = decode(status, raw)
+            if local:
+                stats.pop("model_confidence", None)
+            if stats.get("report_format") == "normalized_json" and not probe:
+                try:
+                    raw = reports.normalize_model_response(raw)
+                except (
+                    ValueError,
+                    TypeError,
+                    LookupError,
+                    AttributeError,
+                    RecursionError,
+                ):
+                    # An unexpected envelope serialization failure must not
+                    # interrupt the HTTP response or permit Markdown repair.
+                    stats["report_format"] = "invalid_json"
+                    stats.pop("model_confidence", None)
+                    answer = json.loads(raw)["choices"][0]["message"]["content"]
             stats.update(context_stats)
             if not local and not probe:
                 stats["primary_elapsed"] = elapsed
@@ -461,6 +478,19 @@ class Handler(BaseHTTPRequestHandler):
                     for name in trace["wanted"]
                 )
             if not probe and not (trace and trace["wanted"]):
+                if answer and values and not local:
+                    if stats.get("report_format") == "invalid_json":
+                        stats["review_state"] = "Разделы не проверены: JSON не разобран"
+                    elif not cfg["assist"] or not cfg.get("check_sections", True):
+                        stats["review_state"] = "Проверка разделов отключена"
+                    elif not reports.template(cfg["prompt"]):
+                        stats["review_state"] = "Шаблон разделов не найден"
+                    elif not cfg.get("repair"):
+                        stats["review_state"] = "Только проверка, дополнение отключено"
+                    else:
+                        stats["review_state"] = "Заключение: " + reports.MODES.get(
+                            cfg.get("conclusion", "hybrid"), "Гибридный"
+                        )
                 raw, answer = reports.review(
                     data,
                     raw,
@@ -479,7 +509,13 @@ class Handler(BaseHTTPRequestHandler):
                     snapshot=values,
                     observed=observed,
                     scope=self.server.sid,
-                    issues=reports.audit(values, answer, raw),
+                    issues=(
+                        [
+                            "Формат ответа ИИ не распознан: JSON не разобран. Сверка текста не выполнена."
+                        ]
+                        if stats.get("report_format") == "invalid_json"
+                        else reports.audit(values, answer, raw)
+                    ),
                 )
                 if trace and trace["results"]:
                     if cfg.get("tool_verify", True):
@@ -535,6 +571,11 @@ class Handler(BaseHTTPRequestHandler):
                     else ""
                 )
                 + (" | повтор " + stats["attempt"] if stats.get("attempt") else "")
+                + (
+                    " | " + reports.response_status(stats)
+                    if answer and not probe and reports.response_status(stats)
+                    else ""
+                )
                 + (" | " + reports.verdict(stats) if answer and not probe else "")
                 + (f" | {stats['speed']:.1f} ток/с" if stats.get("speed") else ""),
                 True,
@@ -735,18 +776,13 @@ def decode(status, raw):
             stats["input_speed"] = count * 1e9 / duration
         if stats["calls"] or choice.get("finish_reason") != "stop":
             return stats, ""
-        text = msg.get("content")
-        if not isinstance(text, str):
-            return stats, ""
-        text = text.strip()
-        if text.startswith("```") and text.endswith("```"):
-            text = text.split("\n", 1)[-1][:-3].strip()
-        try:
-            obj = json.loads(text)
-            if isinstance(obj, dict) and isinstance(obj.get("analysis"), str):
-                text = obj["analysis"].strip()
-        except ValueError:
-            pass
+        obj, text, kind = reports.parse_model_report(msg.get("content"))
+        if text:
+            stats["report_format"] = kind
+        if obj:
+            confidence = obj.get("confidence")
+            if type(confidence) in (int, float) and 0 <= confidence <= 1:
+                stats["model_confidence"] = confidence
         return stats, text
     except (ValueError, TypeError, AttributeError, LookupError, RecursionError):
         return stats, ""

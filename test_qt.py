@@ -208,6 +208,33 @@ class QtTests(unittest.TestCase):
         storage.save_rows(rows, self.old)
         self.assertEqual(storage.read_rows(), [{}, {}])
 
+    def test_render_legacy_and_invalid_envelopes(self):
+        w = self.w
+        original = json.dumps(
+            dict(
+                analysis="## 1. Общее состояние системы\nПроверено\nRSS ~21 МБ",
+                confidence=0.92,
+            ),
+            ensure_ascii=False,
+        ).replace("~21", "\\~21")
+        row = dict(time=0, model="Qwen", profile="P", total=1, answer=original)
+        w.show_report(row)
+        self.assertTrue(w.answer.source.startswith("## 1."))
+        self.assertNotIn('"analysis"', w.answer.source)
+        self.assertEqual(row["answer"], original)
+        w.show_report(dict(row, answer=original[:-1], report_format="invalid_json"))
+        self.assertIn("JSON не разобран", w.caption.text())
+        self.assertEqual(w.answer.source, original[:-1])
+        w.show_report(
+            dict(
+                row,
+                answer="## 1. Проверено",
+                report_format="normalized_json",
+                model_confidence=0.92,
+            )
+        )
+        self.assertIn("confidence ИИ: 0.92", w.caption.text())
+
     def test_analysis(self):
         doc = dict(
             choices=[

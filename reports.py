@@ -156,17 +156,132 @@ def missing(expected, answer):
     return inspect_report(expected, answer)["missing"]
 
 
+def json_markdown_escapes(text):
+    """Repair only Markdown punctuation escapes and hard breaks outside strings.
+
+    The caller must still validate the entire object. Valid escapes, quoted
+    content, unknown keys and duplicate-key rejection are preserved.
+    """
+    out = []
+    quoted = False
+    i = 0
+    punctuation = "#*_`~|.!+->()[{}]:$%^&;='?,"
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and i + 1 < len(text):
+            following = text[i + 1]
+            if quoted:
+                if following in punctuation:
+                    out.append("\\\\" + following)  # preserve literal Markdown escape
+                else:
+                    out.append(c + following)
+                i += 2
+                continue
+            if following in "\r\n":
+                i += 1
+                continue
+        if c == '"':
+            quoted = not quoted
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def parse_model_report(content):
+    """Return (envelope, analysis, format), never guess missing JSON fields."""
+    if not isinstance(content, str):
+        return None, "", "text"
+    original = content.strip()
+    text = original.lstrip("\ufeff").strip()
+    fence = re.fullmatch(
+        r"```(?:json|markdown|md)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*", text, re.S | re.I
+    )
+    if fence:
+        text = fence[1].strip()
+    candidate = text
+    # Some clients double-encode content. Unwrap at most one extra JSON string,
+    # and only accept a complete diagnostic object, not a JSON fragment.
+    changed = text != original
+    for depth in range(2):
+        diagnostic = bool(
+            re.search(
+                r'(?:"|\\")(?:(?:root_cause|confidence|analysis|remediation_plan))(?:"|\\")\s*:',
+                candidate,
+            )
+        )
+        if not candidate.startswith(("{", '"')):
+            break
+        try:
+            obj = strict_json(candidate)
+        except (ValueError, RecursionError):
+            if not diagnostic or any(
+                ord(c) < 32 and c not in "\r\n\t" for c in candidate
+            ):
+                break
+            try:
+                obj = strict_json(json_markdown_escapes(candidate), allow_controls=True)
+                changed = True
+            except (ValueError, RecursionError):
+                break
+        if isinstance(obj, str) and depth == 0:
+            candidate = obj.strip().lstrip("\ufeff").strip()
+            changed = True
+            continue
+        if (
+            isinstance(obj, dict)
+            and isinstance(obj.get("analysis"), str)
+            and obj["analysis"].strip()
+        ):
+            try:
+                # Reject overflow/nonfinite values and lone surrogates before
+                # rewriting an envelope to be consumed by Tachyon.
+                compact_json(obj).encode("utf-8")
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                break
+            return (
+                obj,
+                obj["analysis"].strip(),
+                "normalized_json" if changed else "json",
+            )
+        break
+    if (candidate.startswith(("{", '"')) or text.startswith("```")) and re.search(
+        r'(?:"|\\")(?:(?:root_cause|confidence|analysis|remediation_plan))(?:"|\\")\s*:',
+        candidate,
+    ):
+        return None, original, "invalid_json"
+    return None, text, "text"
+
+
 def unwrap(text):
-    text = text.strip()
-    if text.startswith("```") and text.endswith("```"):
-        text = text.split("\n", 1)[-1][:-3].strip()
-    try:
-        obj = json.loads(text)
-    except ValueError:
-        return None, text
-    if isinstance(obj, dict) and isinstance(obj.get("analysis"), str):
-        return obj, obj["analysis"].strip()
-    return None, ""
+    obj, analysis, kind = parse_model_report(text)
+    return obj, "" if kind == "invalid_json" else analysis
+
+
+def normalize_model_response(raw):
+    """Serialize a recognized noncanonical envelope; never alter its metadata."""
+    doc = json.loads(raw)
+    msg = doc["choices"][0]["message"]
+    obj, _, kind = parse_model_report(msg.get("content"))
+    if kind == "normalized_json" and obj is not None:
+        msg["content"] = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        return json.dumps(doc, ensure_ascii=True).encode("utf-8")
+    return raw
+
+
+def response_status(row):
+    labels = {
+        "json": "JSON · analysis извлечён",
+        "normalized_json": "JSON · формат нормализован",
+        "invalid_json": "JSON · не разобран, исходный ответ",
+        "text": "Обычный текст",
+    }
+    parts = [labels[row["report_format"]]] if row.get("report_format") in labels else []
+    if row.get("review_state"):
+        parts.append(row["review_state"])
+    confidence = row.get("model_confidence")
+    if type(confidence) in (int, float) and 0 <= confidence <= 1:
+        parts.append(f"confidence ИИ: {confidence:g} (самооценка)")
+    return " · ".join(parts)
 
 
 MODES = {
@@ -270,7 +385,23 @@ def conflict(prior, addition, values, cfg):
 
 
 def review(data, raw, answer, cfg, stats, start, ask, values=None):
-    if not answer or not cfg["assist"] or not cfg.get("check_sections", True):
+    if (
+        not answer
+        or stats.get("report_format") == "invalid_json"
+        or not cfg["assist"]
+        or not cfg.get("check_sections", True)
+    ):
+        return raw, answer
+    # Even direct callers of review() must not reconstruct an invalid JSON
+    # envelope as a Markdown report.
+    try:
+        _, _, kind = parse_model_report(
+            json.loads(raw)["choices"][0]["message"].get("content")
+        )
+        if kind == "invalid_json":
+            stats["report_format"] = kind
+            return raw, answer
+    except (ValueError, TypeError, LookupError, AttributeError, RecursionError):
         return raw, answer
     expected = template(cfg["prompt"])
     if not expected:
@@ -427,6 +558,8 @@ def request_sections(data, cfg, stats, start, ask, answer, values, expected, tod
 
 
 def quality(s):
+    if s.get("report_format") == "invalid_json":
+        return "JSON не разобран · дополнение пропущено"
     if not s.get("required"):
         return "—"
     n = s["required"]
@@ -465,7 +598,7 @@ GUIDE = (
     "Разделяй текущие пробы и историю. Не выводи период, процент или причину из числа ошибок без соответствующих данных. "
     "При успешных пробах и одних исторических ошибках предложи повторное измерение, без смены DNS, очистки кэша и изменения маршрутов. "
     "Не считай suppressed доказательством отказа. Счётчики hs_wins, fails и plain_seg_fails desync не доказывают критический отказ без свежих проверок. "
-    "Нулевые dial_ok/dial_fail означают только отсутствие учтённых попыток, не доступность узла; при обобщении отдельно укажи исключения с ненулевым dial_fail. "
+    "Нулевые dial_ok/dial_fail означают только отсутствие учтённых попыток, не доступность узла и не отсутствие активных соединений; не предполагай незарегистрированные успешные подключения. При обобщении отдельно укажи исключения с ненулевым dial_fail. "
     "Количество записей Flight Recorder не устанавливает их возраст. История инцидентов не подтверждает текущую первопричину. "
     "Не указывай проценты уверенности без метода расчёта. Не рекомендуй замену BusyBox, удаление пакетов или изменение /sbin/ip на основании одной истории. "
     "Если причина не установлена, прямо скажи об этом."
@@ -477,7 +610,7 @@ CONTEXT_MODES = {
 }
 
 
-def strict_json(text):
+def strict_json(text, *, allow_controls=False):
     """Do not transform ambiguous JSON, nonfinite numbers or malformed payloads."""
 
     def unique(pairs):
@@ -491,7 +624,12 @@ def strict_json(text):
     def invalid(value):
         raise ValueError("nonfinite number")
 
-    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
+    return json.loads(
+        text,
+        object_pairs_hook=unique,
+        parse_constant=invalid,
+        strict=not allow_controls,
+    )
 
 
 def compact_json(value):
@@ -909,7 +1047,10 @@ def audit(values, answer, raw):
                 answer += "\n" + obj["root_cause"]
     except (ValueError, TypeError, LookupError, AttributeError, RecursionError):
         pass
-    text = answer.casefold().replace("ё", "е").replace("*", "").replace("`", "")
+    # Literal Markdown escapes in a decoded analysis are display syntax, not
+    # part of a metric (for example Qwen's escaped tilde before RSS).
+    text = re.sub(r"\\([~#*_])", r"\1", answer.casefold().replace("ё", "е"))
+    text = text.replace("*", "").replace("`", "")
 
     from bisect import bisect_right
 
@@ -996,7 +1137,7 @@ def audit(values, answer, raw):
             part,
         )
         and re.search(
-            r"не содержат активн|все .{0,50}историческ|это исторические данные|только историческ|давно (?:произошли|зафиксирован)",
+            r"не содержат активн|все .{0,50}историческ|это исторические данные|только историческ|давно (?:произошли|зафиксирован)|текущи\w+ (?:неудач\w*|отказ\w*|ошиб\w*)",
             part,
         )
         for part in parts
@@ -1013,6 +1154,21 @@ def audit(values, answer, raw):
     ):
         issues.append(
             "История инцидентов — проверьте свежие данные: прошлое событие не подтверждает текущую первопричину."
+        )
+    if any(
+        re.search(r"dial_ok|dial_fail|нулев\w+ счетчик", part)
+        and re.search(
+            r"отсутстви\w+ активн\w+ соединен|успешн\w+ завершен\w* без регистрации|не регистрир\w+ успешн",
+            part,
+        )
+        and not re.search(
+            r"не (?:доказыва|означа|подтвержда|свидетельству)|нельзя (?:судить|считать)",
+            part,
+        )
+        for part in parts
+    ):
+        issues.append(
+            "Счётчики outbound: 0/0 не доказывают отсутствие активных соединений или незарегистрированные успехи."
         )
     if re.search(r"\b\d+\s+отказ\w*\s+из\s+\d+\s+успешн", text):
         issues.append(
@@ -1223,6 +1379,13 @@ def category(msg):
 def evidence(row, before=None, history=()):
     s = row.get("snapshot", {})
     out = ["## Сверка с Tachyon", verdict(row), ""]
+    status = response_status(row)
+    if status:
+        out.append("**Обработка ответа** · " + status + "\n")
+    if "model_confidence" in row:
+        out.append(
+            "Поле confidence задано моделью, а не вычислено Bridge по телеметрии. Оно не подтверждает первопричину и не является измеренной вероятностью сбоя.\n"
+        )
     if not s:
         return "\n\n".join(
             out + ["Нет распознанных данных. Запустите AI Doctor в Tachyon."]

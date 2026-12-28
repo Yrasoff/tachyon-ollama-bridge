@@ -20,6 +20,70 @@ def response(content, reason="stop", **kw):
 
 
 class ReportTests(unittest.TestCase):
+    def test_response_envelopes(self):
+        obj = dict(
+            root_cause="Причина не установлена.",
+            confidence=0.95,
+            analysis=SIX + "\nПамять RSS ~24 МБ.",
+            remediation_plan=[],
+            future={"field": "保留"},
+        )
+        valid = json.dumps(obj, ensure_ascii=False, indent=2)
+        for content in (
+            valid,
+            "```json\n" + valid + "\n```",
+            "\ufeff" + valid,
+            json.dumps(valid, ensure_ascii=False),
+            valid.replace("\\n", "\n"),
+            valid.replace("\n", "\\\n"),
+            valid.replace("~24", "\\~24"),
+        ):
+            envelope, text, kind = r.parse_model_report(content)
+            self.assertIsNotNone(envelope, content)
+            self.assertEqual(
+                {k: v for k, v in obj.items() if k != "analysis"},
+                {k: v for k, v in envelope.items() if k != "analysis"},
+            )
+            self.assertEqual(text.replace("\\~24", "~24"), obj["analysis"])
+            self.assertIn(kind, ("json", "normalized_json"))
+        self.assertEqual(
+            r.parse_model_report("Обычный ответ"), (None, "Обычный ответ", "text")
+        )
+        for content in (
+            valid[:-1],
+            valid[:-1] + ', "analysis":"другой"}',
+            valid.replace("0.95", "NaN"),
+            valid.replace("0.95", "1e999"),
+            valid.replace("~24", "\\q24"),
+            '{"analysis":""}',
+            '{"analysis":123}',
+            '{"root_cause":"нет"}',
+            valid + "\nс посторонним текстом",
+        ):
+            envelope, text, kind = r.parse_model_report(content)
+            self.assertIsNone(envelope)
+            self.assertEqual(kind, "invalid_json")
+            self.assertEqual(text, content.strip())
+            self.assertEqual(r.unwrap(content), (None, ""))
+
+    def test_escaped_metric_is_audited(self):
+        issues = r.audit(dict(core_rss_bytes=21 * 1048576), "RSS \\~99 МБ", b"{}")
+        self.assertTrue(any("RSS" in v for v in issues))
+
+    def test_compact_current_claims(self):
+        values = dict(recent_flight_failures=9)
+        answer = "Текущие неудачи Flight Recorder (9 записей) не классифицируются как критический отказ. Счётчики dial_ok/dial_fail равны нулю для большинства узлов, что является нормой при отсутствии активных соединений в момент отчёта."
+        issues = r.audit(values, answer, b"{}")
+        self.assertTrue(any(v.startswith("Flight Recorder") for v in issues))
+        self.assertTrue(any(v.startswith("Счётчики outbound") for v in issues))
+        self.assertFalse(
+            r.audit(
+                values,
+                "Нулевые dial_ok/dial_fail не доказывают отсутствие активных соединений.",
+                b"{}",
+            )
+        )
+
     def test_inline_sections_and_known_aliases(self):
         titles = dict(T, **{"1": "Состояние системы", "7": "Заключение"})
         text = "\n".join(f"**{n}. {title}:** Данные {n}" for n, title in titles.items())

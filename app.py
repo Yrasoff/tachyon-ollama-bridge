@@ -861,9 +861,22 @@ class Panel(QMainWindow, UpdatePanel):
         self.diffbtn.setText("Сравнить с исходным")
         self.selected = r
         self.follow = r is self.latest
-        self.answer.show_markdown(r["answer"] if r else "")
+        # Legacy saved reports may contain a JSON envelope; decode for display,
+        # without modifying their stored text or old diagnostic counters.
+        displayed = dict(r) if r else {}
+        text = displayed.get("answer", "")
+        if text and "report_format" not in displayed:
+            _, text, kind = reports.parse_model_report(text)
+            if kind != "text":
+                displayed["report_format"] = kind
+        if displayed.get("report_format") == "invalid_json":
+            self.answer.setPlainText(text)
+        else:
+            self.answer.show_markdown(text)
+        status = reports.response_status(displayed)
         self.caption.setText(
-            f"{clock(r['time'])}   /   {r['model']}   /   {r['profile']}   /   {num(r['total'])} токенов  /  {reports.quality(r)}"
+            f"{clock(r['time'])}   /   {r['model']}   /   {r['profile']}   /   {num(r['total'])} токенов  /  {reports.quality(displayed)}"
+            + ("   /   " + status if status else "")
             if r
             else "Нет завершённых отчётов"
         )
@@ -941,7 +954,12 @@ class Panel(QMainWindow, UpdatePanel):
                 "Примените профиль с пронумерованными заголовками вида ## 1. Тема."
             )
         r = rows[0]
-        self.recheck_result = reports.inspect_report(expected, r["answer"])
+        text = r["answer"]
+        if r.get("report_format") == "invalid_json" or "report_format" not in r:
+            _, text, kind = reports.parse_model_report(text)
+            if kind == "invalid_json":
+                return self.warn("JSON ответа не разобран; повторите диагностику.")
+        self.recheck_result = reports.inspect_report(expected, text)
         self.length()
         msg = (
             "Повторная проверка · "

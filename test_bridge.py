@@ -19,6 +19,7 @@ class Mock(b.BaseHTTPRequestHandler):
     def do_POST(self):
         d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.payload = d
+        self.server.request_count = getattr(self.server, "request_count", 0) + 1
         if d.get("test_error"):
             return self.send(
                 {
@@ -28,7 +29,7 @@ class Mock(b.BaseHTTPRequestHandler):
                 },
                 400,
             )
-        m = {"content": "OK"}
+        m = {"content": getattr(self.server, "response_content", "OK")}
         if "tools" in d or d.get("test_unsolicited_call"):
             m = {
                 "tool_calls": [
@@ -62,6 +63,88 @@ class Tests(unittest.TestCase):
         self.data = dict(
             model=b.DEFAULT["model"], messages=[dict(role="system", content="SECRET")]
         )
+
+    def test_json_response_repair_end_to_end(self):
+        import storage, reports
+
+        events = []
+        self.s.event = lambda k, v: events.append((k, v))
+        prompt = storage.PROFILES["Системный администратор"]
+        expected = reports.template(prompt)
+        self.s.cfg.update(
+            assist=True,
+            prompt=prompt,
+            check_sections=True,
+            repair=True,
+            conclusion="hybrid",
+            context_mode="compact",
+        )
+        self.data["messages"].append(
+            dict(
+                role="user",
+                content="Запрос: Диагностика\n"
+                + reports.MARKER
+                + json.dumps(
+                    dict(
+                        healthy=True,
+                        telemetry=dict(
+                            dns_healthy=True,
+                            core_running=True,
+                            wan_healthy=True,
+                            outbound_health=[
+                                dict(tag="direct", dial_ok=17, dial_fail=2)
+                            ],
+                        ),
+                    )
+                ),
+            )
+        )
+        answer = "\n\n".join(
+            f"## {n}. {title}\nДанные" for n, title in expected.items() if n != "7"
+        )
+        answer += "\nFD 54/65535, RSS ~21 МБ. dial_fail=0 для всех узлов."
+        envelope = dict(
+            root_cause="Первопричина не установлена.",
+            confidence=0.92,
+            analysis=answer,
+            remediation_plan=[],
+            extra_field={"keep": True},
+        )
+        malformed = json.dumps(envelope, ensure_ascii=False, indent=2).replace(
+            "~21", "\\~21"
+        )
+        self.mock.response_content = malformed
+        status, raw = b.query(b.CHAT, self.data, port=b.PORT)
+        self.assertEqual(status, 200)
+        doc = json.loads(json.loads(raw)["choices"][0]["message"]["content"])
+        self.assertIn("## 7. Итоговое заключение", doc["analysis"])
+        self.assertIn("Источник · Bridge", doc["analysis"])
+        self.assertTrue(doc["analysis"].startswith("## 1."))
+        self.assertEqual(
+            {k: v for k, v in doc.items() if k != "analysis"},
+            {k: v for k, v in envelope.items() if k != "analysis"},
+        )
+        stats, displayed = events[-1][1][1:]
+        self.assertEqual(displayed, doc["analysis"])
+        self.assertEqual(stats["report_format"], "normalized_json")
+        self.assertEqual(stats["model_confidence"], 0.92)
+        self.assertEqual(stats["origins"], {"7": "Bridge"})
+        self.assertIn("6/7 → 7/7", reports.quality(stats))
+        self.assertTrue(any("всех узлов" in v for v in stats["issues"]))
+        self.assertEqual(self.mock.request_count, 1)
+        self.assertNotIn("Первопричина не установлена", str(self.logs))
+        self.mock.response_content = malformed[:-1]
+        status, raw = b.query(b.CHAT, self.data, port=b.PORT)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            json.loads(raw)["choices"][0]["message"]["content"], malformed[:-1]
+        )
+        stats, displayed = events[-1][1][1:]
+        self.assertEqual(stats["report_format"], "invalid_json")
+        self.assertEqual(displayed, malformed[:-1].strip())
+        self.assertNotIn("origins", stats)
+        self.assertEqual(len(stats["issues"]), 1)
+        self.assertEqual(self.mock.request_count, 2)
 
     def test_diagnostic_format_hint(self):
         import storage
