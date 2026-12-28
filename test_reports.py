@@ -20,6 +20,36 @@ def response(content, reason="stop", **kw):
 
 
 class ReportTests(unittest.TestCase):
+    def test_outbound_summary_without_tag(self):
+        values = dict(nodes=dict(sample=dict(telemetry=dict(dial_ok=75, dial_fail=0))),
+                      recent_flight_failures=20)
+        phrase = "Счётчики ошибок узлов (outbound_health) показывают нулевые значения для dial_fail и dial_ok"
+        text = ("## 2. Проверки\n" + phrase + ", что свидетельствует об отсутствии активных сессий.\n"
+                "## 3. Предупреждения\nСчётчик ошибок узлов (20) относится к общему количеству обработанных операций.")
+        issues = r.audit(values, text, b"{}")
+        self.assertEqual(len(issues), 3)
+        self.assertTrue(any("sample dial_ok=75" in i and "§ 2" in i for i in issues))
+        self.assertTrue(any("§ 3" in i and "recent_flight_failures=20" in i for i in issues))
+        self.assertFalse(r.audit(values, phrase + " для большинства узлов.", b"{}"))
+        self.assertFalse(r.audit(values, "Нулевые dial_ok/dial_fail не доказывают отсутствие активных сессий.", b"{}"))
+        self.assertFalse(r.audit(values, "Счётчик ошибок узлов (20) не относится к общему числу операций.", b"{}"))
+
+    def test_small_fd_difference(self):
+        def group(n, limit):
+            issue, = r.audit(dict(core_fd_open=n, core_fd_limit=limit), f"FD 51/{limit}", b"{}")
+            return r.issue_group(issue)
+        self.assertEqual(group(49, 65535), "Справочно")
+        self.assertEqual(group(48, 65535), "Расхождения")
+        self.assertEqual(group(49, 52), "Расхождения")
+
+    def test_outbound_delta_percent(self):
+        def sample(ok, fail):
+            return dict(nodes=dict(selector=dict(telemetry=dict(dial_ok=ok, dial_fail=fail))))
+        old = sample(10, 4)
+        self.assertIn("За интервал 1 из 4 (25,00 %)", "\n".join(r.node_table(sample(13, 5), old, 60)))
+        self.assertIn("Новых учтённых попыток нет", "\n".join(r.node_table(old, old, 60)))
+        self.assertNotIn("За интервал", "\n".join(r.node_table(sample(3, 0), old, 60)))
+
     def test_fd_mismatch_context(self):
         snapshot = dict(core_fd_open=75, core_fd_limit=65535)
         issues = r.audit(snapshot, "## 4. Ресурсы\nFD 74/65535", b"{}")

@@ -116,7 +116,7 @@ class QtTests(unittest.TestCase):
             self.a.processEvents()
             self.assertTrue(w.summary.isVisible())
             self.assertEqual(
-                [x.text() for x in w.badges], ["Есть аномалии", "1", "0", "8 мин 27 с"]
+                [x.text() for x in w.badges], ["Есть аномалии", "0", "0", "1", "0", "8 мин 27 с"]
             )
             self.assertEqual(w.answer.verticalScrollBar().value(), 0)
             self.assertEqual(w.answer.horizontalScrollBar().maximum(), 0)

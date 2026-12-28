@@ -253,12 +253,13 @@ class Panel(QMainWindow, UpdatePanel):
         grid = QHBoxLayout(self.summary)
         grid.setContentsMargins(0, 0, 0, 0)
         self.badges = []
-        for title in ("Состояние системы", "Расхождения", "Предупреждения", "Интервал"):
+        for title in ("Состояние", "Расхождения", "Проверить", "Справочно", "Нет данных", "Интервал"):
             card = QFrame()
             card.setObjectName("card")
             stack = QVBoxLayout(card)
             stack.addWidget(label(title, "sub"))
             value = label("—", "value")
+            value.setWordWrap(True)
             self.badges.append(value)
             stack.addWidget(value)
             grid.addWidget(card, 1)
@@ -799,10 +800,12 @@ class Panel(QMainWindow, UpdatePanel):
         if all(flags) and s.get("anomalies_count"):
             state, color = "Есть аномалии", "#f0bf68"
         issues = r.get("issues", [])
-        mismatch = sum(
-            reports.category(i) in ("Противоречие", "Расхождение") for i in issues
-        )
-        warnings = len(issues) - mismatch
+        groups = [reports.issue_group(i) for i in issues]
+        counts = [
+            (str(groups.count(name)), tint if name in groups else MUTED)
+            for name, tint in (("Расхождения", RED), ("Проверить", "#ffd180"),
+                               ("Справочно", "#80bfff"), ("Нет данных", MUTED))
+        ]
         interval = "—"
         if before:
             minutes, seconds = divmod(round(r["observed"] - before["observed"]), 60)
@@ -811,8 +814,7 @@ class Panel(QMainWindow, UpdatePanel):
             self.badges,
             [
                 (state, color),
-                (str(mismatch), RED if mismatch else AQUA),
-                (str(warnings), "#ffd180" if warnings else AQUA),
+                *counts,
                 (interval, MUTED),
             ],
         ):

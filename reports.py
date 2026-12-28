@@ -1164,7 +1164,7 @@ def audit(values, answer, raw):
     if any(
         re.search(r"dial_ok|dial_fail|нулев\w+ счетчик", part)
         and re.search(
-            r"отсутстви\w+ активн\w+ соединен|успешн\w+ завершен\w* без регистрации|не регистрир\w+ успешн",
+            r"отсутстви\w+ активн\w+ (?:соединен|сесси)|успешн\w+ завершен\w* без регистрации|не регистрир\w+ успешн",
             part,
         )
         and not re.search(
@@ -1192,6 +1192,17 @@ def audit(values, answer, raw):
                 f"Flight Recorder{where(active.start())} — в отчёте «{count} активных ошибок». "
                 f"recent_flight_failures={count} показывает число записей. "
                 "Для оценки текущих отказов нужны время событий и интервал наблюдения."
+            )
+    if count:
+        operations = re.search(
+            rf"\bсчетчик ошибок узлов\s*\({count}\)\s+(?:относится к|показывает|означает) "
+            r"(?:общ\w+ )?(?:количеств\w*|числ\w*) (?:обработанных )?операций", text
+        )
+        if operations:
+            issues.append(
+                f"Flight Recorder{where(operations.start())} — в отчёте указаны операции. "
+                f"В снимке recent_flight_failures={count} — число записей об отказах. "
+                "Совпадение чисел не устанавливает связь с общим числом операций."
             )
     for title, ids, pattern in [
         (
@@ -1257,8 +1268,12 @@ def audit(values, answer, raw):
             if k == "core_fd_open" and values.get("core_fd_limit", 0) > 0:
                 actual, limit = values[k], values["core_fd_limit"]
                 usage = f"{100 * actual / limit:.2f}".replace(".", ",")
+                prefix = "Небольшая разница FD" if (
+                    abs(actual - v) <= 2 and max(actual, v) * 100 < limit
+                    and set(claims.get("core_fd_limit", {})) <= {limit}
+                ) else "Сверьте core_fd_open"
                 issues.append(
-                    f"Сверьте core_fd_open{loc} — в отчёте {v}, в снимке {actual} из {limit} "
+                    f"{prefix}{loc} — в отчёте {v}, в снимке {actual} из {limit} "
                     f"({usage} % лимита). Разница (снимок минус отчёт) {actual - v:+d}. "
                     "Число открытых дескрипторов может меняться между замерами. "
                     "По разнице нельзя установить причину."
@@ -1333,6 +1348,8 @@ def verdict(row):
         return "Нет снимка телеметрии"
     n = sum(k in s for k in CHECKS)
     if row.get("issues"):
+        if all(issue_group(v) == "Справочно" for v in row["issues"]):
+            return f"Справочно · {len(row['issues'])}"
         return f"Проверить выводы · {len(row['issues'])}"
     if n < 4:
         return f"Неполные данные · {n}/4"
@@ -1380,7 +1397,19 @@ def format_value(s, k):
     return str(v)
 
 
+def issue_group(msg):
+    if msg.startswith("Небольшая разница FD"):
+        return "Справочно"
+    if msg.startswith("Нет данных"):
+        return "Нет данных"
+    if msg.startswith(("В тексте", "Заявление", "Сверьте")):
+        return "Расхождения"
+    return "Проверить"
+
+
 def category(msg):
+    if issue_group(msg) == "Справочно":
+        return "Справочно"
     if msg.startswith(("В тексте", "Заявление")):
         return "Противоречие"
     if msg.startswith("Сверьте"):
@@ -1494,6 +1523,7 @@ def evidence(row, before=None, history=()):
         out += [
             "",
             "### До и после",
+            "Снимки · " + " → ".join(time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(x["observed"])) for x in (before, row)) + "\n",
             f"Между запросами Bridge прошло {minutes} мин {secs:02d} с. Период накопления счётчиков неизвестен.",
         ]
         if (
@@ -1710,9 +1740,13 @@ def node_table(s, old, dt):
         else:
             ok, fail = [y - x for x, y in pairs]
             rate = f"{fail*60/dt:.2f}".replace(".", ",")
-            notes.append(f"- {tag} · успехи +{ok}, отказы +{fail} ({rate} в минуту).")
+            attempts = ok + fail
+            share = f"{100 * fail / attempts:.2f}".replace(".", ",") if attempts else None
+            detail = (f"За интервал {fail} из {attempts} ({share} %)." if attempts
+                      else "Новых учтённых попыток нет. Доля за интервал не определена.")
+            notes.append(f"- {tag} · успехи +{ok}, отказы +{fail} ({rate} в минуту). {detail}")
     if skipped:
-        notes.append(f"- Без активности в обоих снимках · {skipped} узлов скрыто.")
+        notes.append(f"- Счётчики 0/0 в обоих снимках · скрыто узлов: {skipped}. Доступность не оценивалась.")
     return (
         lines
         + [""]
@@ -1739,6 +1773,26 @@ def review_nodes(values, text, action_ids, where):
         for tag, group in nodes.items()
         if counter(group, "dial_ok") == 0 and counter(group, "dial_fail") == 0
     }
+    for match in re.finditer(r"[^\n;!?]+", text):
+        line = match[0]
+        zero_pair = re.search(
+            r"(?:счетчики (?:ошибок )?узлов|outbound_health)[^.;!?]{0,40}"
+            r"показывают нулевые значения для dial_fail и dial_ok\b", line
+        )
+        if zero_pair and not re.search(
+            r"большинств|части узлов|некотор|кроме|исключен|только для|не показывают", line
+        ):
+            active = sorted(
+                (tag, k, counter(group, k))
+                for tag, group in nodes.items() for k in ("dial_ok", "dial_fail")
+                if (counter(group, k) or 0) > 0
+            )
+            if active:
+                examples = ", ".join(f"{tag} {k}={v}" for tag, k, v in active[:4])
+                yield (
+                    "Заявление о нулевых dial_fail и dial_ok" + where(match.start()) +
+                    " не учитывает данные outbound_health. Примеры из снимка: " + examples + "."
+                )
     for line in re.split(r"[\n;!?]+|\.(?=\s|$)", text):
         matches = re.findall(r"\b(dial_fail|dial_ok)\s*[:=]\s*(\d{1,20})\b", line)
         tags = [
