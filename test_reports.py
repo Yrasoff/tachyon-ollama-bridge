@@ -66,6 +66,19 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(text, content.strip())
             self.assertEqual(r.unwrap(content), (None, ""))
 
+    def test_missing_closing_fence(self):
+        obj = dict(root_cause="Нет", confidence=0.95, analysis=SIX, remediation_plan=[])
+        body = json.dumps(obj, ensure_ascii=False, indent=2)
+        for prefix in ("```json\n\n", "```JSON \r\n", "```\n"):
+            raw = response(prefix + body)
+            stats, text = b.decode(200, raw)
+            self.assertEqual(stats["report_format"], "normalized_json")
+            self.assertEqual(text, SIX)
+            normalized = json.loads(r.normalize_model_response(raw))
+            self.assertEqual(json.loads(normalized["choices"][0]["message"]["content"]), obj)
+            for bad in (body[:-1], body + " хвост", body + body):
+                self.assertEqual(r.parse_model_report(prefix + bad)[2], "invalid_json")
+
     def test_escaped_metric_is_audited(self):
         issues = r.audit(dict(core_rss_bytes=21 * 1048576), "RSS \\~99 МБ", b"{}")
         self.assertTrue(any("RSS" in v for v in issues))

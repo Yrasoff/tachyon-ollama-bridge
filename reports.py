@@ -198,6 +198,12 @@ def parse_model_report(content):
     )
     if fence:
         text = fence[1].strip()
+    else:
+        # A model may stop after the complete object, before closing its fence.
+        # Keep the entire body for JSON validation; never extract a substring.
+        opening = re.match(r"```(?:json)?[ \t]*\r?\n", text, re.I)
+        if opening and text[opening.end():].lstrip().startswith("{"):
+            text = text[opening.end():].strip()
     candidate = text
     # Some clients double-encode content. Unwrap at most one extra JSON string,
     # and only accept a complete diagnostic object, not a JSON fragment.
