@@ -82,6 +82,18 @@ class QtTests(unittest.TestCase):
         self.assertIn("Компактный", w.hist.item(0, 7).text())
         self.assertEqual(w.hist.item(1, 7).text(), "—")
 
+    def test_flight_table(self):
+        batch = app.reports.flight_batch(
+            [dict(outbound="direct", host="host.example:443", ts=1700000000,
+                  error_kind="connect_timeout")], {}
+        )
+        view = self.w.answer
+        view.show_evidence("\n".join(app.reports.flight_evidence(batch)))
+        table = view.document().rootFrame().childFrames()[0]
+        self.assertEqual((table.columns(), table.rows()), (4, 2))
+        for column, expected in enumerate(("direct", "host.example:443", "connect_timeout", "2023-11-14 22:13:20")):
+            self.assertEqual(table.cellAt(1, column).firstCursorPosition().block().text(), expected)
+
     def test_quote_card_rendering(self):
         w = self.w
         s = dict(recent_flight_failures=20)

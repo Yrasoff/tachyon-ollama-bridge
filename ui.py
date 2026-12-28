@@ -310,6 +310,8 @@ class MarkdownView(QTextEdit):
                 fmt = table.format()
                 fmt.setWidth(QTextLength(QTextLength.PercentageLength, 98))
                 widths = {2: [55, 45], 4: [34, 23, 23, 20]}.get(table.columns())
+                if heading == "Узел" and table.columns() == 4:
+                    widths = [19, 31, 23, 27]
                 if tint and table.columns() == 2:
                     widths = [28, 72]
                 if widths:

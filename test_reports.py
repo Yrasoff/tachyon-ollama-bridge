@@ -1047,11 +1047,50 @@ class Bridge64(unittest.TestCase):
         self.assertFalse(list(r.tool_issues(self.trace(dict(entries=[])))))
         self.assertFalse(self.trace({}, "Не вызывай get_flight_failures")["wanted"])
 
+    def test_event_attribution(self):
+        entries = [
+            dict(host="Api.Example.org", outbound_tag="direct", error_kind="timeout", ts=1700000000000),
+            dict(domain="other.example", outbound="sel-Test", err_class="dns_error", timestamp="2023-11-15T02:13:20+04:00"),
+            dict(host="192.0.2.1", outbound="direct", outbound_tag="sel-Test", time="now"),
+        ]
+        trace = self.trace(dict(entries=entries), args=dict(outbound="direct"))
+        report = r.evidence(dict(snapshot=dict(tool_trace=trace)))
+        self.assertIn("| direct | api.example.org | timeout | 2023-11-14 22:13:20 |", report)
+        self.assertIn("| sel-Test | other.example", report)
+        self.assertEqual(report.count("2023-11-14 22:13:20"), 2)
+        self.assertIn("| — | 192.0.2.1 | — | — |", report)
+        self.assertTrue(any("фильтра" in x for x in r.flight_issues(trace, "")))
+        self.assertIn("в 2 из 3", report)
+
+    def test_empty_vs_counter(self):
+        s = dict(recent_flight_failures=17)
+        self.assertIn("только число записей", r.evidence(dict(snapshot=s)))
+        s["tool_trace"] = self.trace(dict(entries=[], total_in_ring=256))
+        report = r.evidence(dict(snapshot=s))
+        self.assertIn("Выборка пуста", report)
+        self.assertNotIn("только число записей", report)
+        self.assertNotIn("256", report)
+
+    def test_partial_sample(self):
+        trace = self.trace(dict(entries=[None] + [dict(host="test.example")]*30))
+        self.assertIn("Показано: 29", r.evidence(dict(snapshot=dict(tool_trace=trace))))
+        self.assertTrue(any("часть" in x for x in r.flight_issues(trace, "")))
+        for host in ("https://user:pw@example.org", "connect_timeout", "bad|host", "bad.example/path"):
+            self.assertIsNone(r.flight_host(host))
+        self.assertEqual(r.flight_host("2001:db8::1"), "2001:db8::1")
+        self.assertIsNone(r.flight_time("2026-12-28T15:00:00"))
+        self.assertEqual(r.flight_host("Host.Example:443"), "host.example:443")
+        self.assertEqual(r.flight_host("[2001:db8::1]:80"), "[2001:db8::1]:80")
+        self.assertIsNone(r.flight_host("host.example:99999"))
+
     def test_domains(self):
         e = dict(host="api.telegram.org", error_kind="connect_timeout", token="SECRET")
         trace = self.trace(dict(entries=[e, e, dict(host="https://secret/path")]))
         result = r.evidence(dict(snapshot=dict(tool_trace=trace)))
-        self.assertIn("direct · api.telegram.org · connect_timeout · 2", result)
+        self.assertIn("Фильтр outbound · direct", result)
+        self.assertEqual(result.count("| — | api.telegram.org |"), 2)
+        self.assertNotIn("| direct | api.telegram.org |", result)
+        self.assertIn("узел не указан · api.telegram.org · connect_timeout · 2", trace["flights"])
         self.assertNotIn("secret", result.lower())
 
     def test_scope(self):

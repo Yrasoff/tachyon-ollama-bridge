@@ -1556,11 +1556,19 @@ def evidence(row, before=None, history=()):
             out.append(
                 f"| {name} | " + (origin + " · " if origin else "") + status + " |"
             )
-        if trace["flights"]:
+        if trace.get("flight_batch") is not None:
+            out.extend(flight_evidence(trace["flight_batch"]))
+        elif trace["flights"]:
             out += ["", "### Flight Recorder · полученные записи", ""] + [
                 "- " + x for x in trace["flights"]
             ]
         out.append("")
+    if "recent_flight_failures" in s and not (trace and trace.get("flight_batch") is not None):
+        out += ["", "### Flight Recorder · только число записей", "",
+                f"В снимке {s['recent_flight_failures']} записей. Детали событий не получены. "
+                "Связь с конкретным узлом и адресом не установлена.",
+                "", "Для проверки direct в AI Doctor:", "",
+                "    Вызови get_flight_failures с параметрами outbound: direct, limit: 30.", ""]
     old = before.get("snapshot", {}) if before else {}
     dns = "dns_upstream_errors"
     if s.get("dns_sources"):
@@ -2036,6 +2044,7 @@ def tool_trace(data, known):
     }
     question = ""
     pending, results, flights = {}, {}, []
+    batch = None
     received = set()
     origins = {}
     for m in messages:
@@ -2049,6 +2058,7 @@ def tool_trace(data, known):
             pending.clear()
             results.clear()
             flights.clear()
+            batch = None
         if role == "assistant" and isinstance(m.get("tool_calls"), list):
             for call in m["tool_calls"]:
                 if not isinstance(call, dict) or not isinstance(
@@ -2059,12 +2069,18 @@ def tool_trace(data, known):
                 name, cid = fn.get("name"), call.get("id", "call_0")
                 if isinstance(cid, str) and isinstance(name, str) and name in known:
                     origins[name] = "Bridge" if cid.startswith("call_bridge_") else "ИИ"
+                    if name == "get_flight_failures":
+                        batch = None
+                        flights.clear()
                     pending[cid] = (name, fn.get("arguments"))
                     results[name] = "нет результата"
         cid = m.get("tool_call_id")
         if role != "tool" or not isinstance(cid, str) or cid not in pending:
             continue
         name, args = pending.pop(cid)
+        if name == "get_flight_failures":
+            batch = None
+            flights.clear()
         received.add(cid)
         try:
             obj = json.loads(m.get("content"))
@@ -2080,16 +2096,10 @@ def tool_trace(data, known):
                 status = "ответ не распознан"
             else:
                 status = f"записей · {len(entries)}"
-                flights.extend(flight_summary(entries, args))
+                batch = flight_batch(entries, args)
+                flights.extend(flight_summary(batch))
                 if re.search(r"\boutbound\W{1,12}direct\b", question, re.I):
-                    try:
-                        params = json.loads(args)
-                    except (ValueError, TypeError, RecursionError):
-                        params = {}
-                    if (
-                        not isinstance(params, dict)
-                        or params.get("outbound") != "direct"
-                    ):
+                    if batch["requested"] != "direct":
                         status = "фильтр direct не подтверждён"
         else:
             status = "ответ получен"
@@ -2102,40 +2112,126 @@ def tool_trace(data, known):
         wanted=wanted,
         results=results,
         flights=flights,
+        flight_batch=batch,
         origins=origins,
         received_count=len(received),
     )
 
 
-def flight_summary(entries, args):
+def flight_params(args):
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except (ValueError, RecursionError):
+            return {}
+    return args if isinstance(args, dict) else {}
+
+
+def flight_time(value):
+    """Only unambiguous epoch seconds/milliseconds or timezone-aware ISO."""
+    from datetime import datetime, timezone
+
     try:
-        args = json.loads(args)
-    except (ValueError, TypeError, RecursionError):
-        args = {}
-    direct = isinstance(args, dict) and args.get("outbound") == "direct"
-    grouped = Counter()
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{10}(?:[0-9]{3})?", value):
+            value = int(value)
+        if type(value) in (int, float):
+            if 10**12 <= value < 10**13:
+                value /= 1000
+            if not 10**9 <= value < 10**10:
+                return None
+            moment = datetime.fromtimestamp(value, timezone.utc)
+        elif isinstance(value, str) and len(value) <= 40:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                return None
+        else:
+            return None
+        return moment.astimezone(timezone.utc).isoformat(timespec="seconds").replace("T", " ")[:19]
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def flight_host(value):
+    import ipaddress
+
+    if not isinstance(value, str) or len(value) > 259:
+        return None
+    pair = re.fullmatch(r"(?:\[([0-9a-fA-F:]+)\]|([a-zA-Z0-9.-]+)):(\d{1,5})", value)
+    if pair:
+        if not 1 <= int(pair[3]) <= 65535:
+            return None
+        if pair[1]:
+            try:
+                return f"[{ipaddress.IPv6Address(pair[1])}]:{pair[3]}"
+            except ValueError:
+                return None
+        host = flight_host(pair[2])
+        return f"{host}:{pair[3]}" if host else None
+    if not re.fullmatch(r"[a-zA-Z0-9.:-]{1,253}", value):
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    host = value.lower().rstrip(".")
+    if "." in host and not host.replace(".", "").isdigit() and all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+        for label in host.split(".")
+    ):
+        return host
+    return None
+
+
+def flight_batch(entries, args):
+    def tag_name(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[\w.:+-]{1,100}", value) else None
+
+    requested = tag_name(flight_params(args).get("outbound"))
+    rows = []
     for entry in entries[:30]:
         if not isinstance(entry, dict):
             continue
-        host = entry.get("host") or entry.get("domain")
-        if not isinstance(host, str) or not re.fullmatch(
-            r"[a-zA-Z0-9.:-]{1,253}", host
-        ):
-            host = "адрес скрыт или отсутствует"
-        error = entry.get("error_kind")
+        tags = [entry[k] for k in ("outbound", "outbound_tag") if entry.get(k)]
+        tag = tag_name(tags[0]) if tags and all(v == tags[0] for v in tags) else None
+        host = flight_host(entry.get("host")) or flight_host(entry.get("domain"))
+        error = entry.get("error_kind") or entry.get("err_class")
         if not isinstance(error, str) or not re.fullmatch(r"[\w-]{1,60}", error):
-            error = "без класса"
-        tag = entry.get("outbound") or entry.get("outbound_tag")
-        label = (
-            "direct"
-            if tag == "direct" or (not tag and direct)
-            else "другой или неизвестный узел"
-        )
-        grouped[label, host.casefold(), error] += 1
-    return [
-        f"{tag} · {host} · {err} · {count}"
-        for (tag, host, err), count in grouped.items()
-    ]
+            error = None
+        if host and error and host == error.casefold():
+            host = None
+        stamp = next((entry[k] for k in ("timestamp", "ts", "time") if k in entry), None)
+        when = flight_time(stamp)
+        if tag or host or error or when:
+            rows.append(dict(tag=tag, host=host, error=error, time=when))
+    return dict(requested=requested, rows=rows, total=len(entries))
+
+
+def flight_summary(batch):
+    grouped = Counter(
+        (row["tag"] or "узел не указан", row["host"] or "адрес скрыт или отсутствует",
+         row["error"] or "без класса") for row in batch["rows"]
+    )
+    return [f"{tag} · {host} · {error} · {n}" for (tag, host, error), n in grouped.items()]
+
+
+def flight_evidence(batch):
+    rows, requested = batch["rows"], batch["requested"]
+    out = ["", "### Flight Recorder · get_flight_failures", "",
+           f"Фильтр outbound · {card_cell(requested) if requested else 'не указан или не распознан'}. "
+           f"Получено записей: {batch['total']}. Показано: {len(rows)}.", ""]
+    if not batch["total"]:
+        return out + ["Выборка пуста. Это не исключает прошлых отказов или событий вне фильтра.", ""]
+    if not rows:
+        return out + ["Не удалось распознать записи. Связь с адресами не установлена.", ""]
+    linked = sum(bool(r["tag"] and r["host"]) for r in rows)
+    out += [f"Узел и адрес указаны вместе в {linked} из {len(rows)} показанных записей. "
+            "Прочерк означает отсутствие распознанного значения. Фильтр не подставляется вместо узла.",
+            "", "| Узел | Назначение | Класс ошибки | Время UTC |", "| --- | --- | --- | --- |"]
+    for row in rows:
+        out.append("| " + " | ".join(card_cell(row[k] or "—") for k in ("tag", "host", "error", "time")) + " |")
+    if requested and any(r["tag"] and r["tag"] != requested for r in rows):
+        out += ["", "**Внимание** · В ответе есть узлы, отличающиеся от фильтра."]
+    return out + ["", "События относятся к полученной выборке. Они не доказывают текущую недоступность адреса или причину отказа.", ""]
 
 
 def successful_tool(status):
@@ -2236,6 +2332,14 @@ def flight_issues(trace, answer):
     if not status:
         return
     text = answer.casefold().replace("*", "").replace(chr(96), "")
+    batch = trace.get("flight_batch")
+    if batch:
+        requested = batch["requested"]
+        if requested and any(r["tag"] and r["tag"] != requested for r in batch["rows"]):
+            yield "Инструмент get_flight_failures — узел в записи отличается от фильтра."
+        if len(batch["rows"]) != batch["total"]:
+            yield "Нет данных для полной сверки Flight Recorder — часть записей не показана."
+            return
     counts = Counter()
     for item in trace["flights"]:
         _, host, error, n = item.split(" · ")
