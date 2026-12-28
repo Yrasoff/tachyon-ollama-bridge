@@ -1254,7 +1254,16 @@ def audit(values, answer, raw):
             )
         elif k in values and values[k] not in entries:
             v, loc = next(iter(entries.items()))
-            if k in FLAGS:
+            if k == "core_fd_open" and values.get("core_fd_limit", 0) > 0:
+                actual, limit = values[k], values["core_fd_limit"]
+                usage = f"{100 * actual / limit:.2f}".replace(".", ",")
+                issues.append(
+                    f"Сверьте core_fd_open{loc} — в отчёте {v}, в снимке {actual} из {limit} "
+                    f"({usage} % лимита). Разница (снимок минус отчёт) {actual - v:+d}. "
+                    "Число открытых дескрипторов может меняться между замерами. "
+                    "По разнице нельзя установить причину."
+                )
+            elif k in FLAGS:
                 issues.append(
                     f"В тексте {k}={str(v).lower()}{loc}, в снимке {str(values[k]).lower()}."
                 )
@@ -1459,7 +1468,12 @@ def evidence(row, before=None, history=()):
             "",
         ]
     if dns not in s:
-        out.append("**Нет данных** · Нет однозначного значения счётчика ошибок DNS.")
+        out.append(
+            "**Счётчик ошибок DNS** · Значения источников различаются."
+            if s.get("dns_sources")
+            else "**Счётчик ошибок DNS** · В снимке нет значения."
+        )
+        out.append("Результат пробы DNS показан отдельно. Отсутствие единого счётчика не означает сбой DNS.")
         candidates = [
             v
             for v in history
@@ -1643,7 +1657,10 @@ def node_table(s, old, dt):
     if reset:
         lines += [reset + " Темп не рассчитан.", ""]
     lines += [
-        "| Узел и источник | Успехи | Отказы | Класс ошибки |",
+        "Доля отказов рассчитана отдельно для каждой строки по сумме успехов и отказов. "
+        "При 0/0 или неполной паре доля не определяется. Значения разных узлов не складываются.",
+        "",
+        "| Узел и источник | Успехи | Отказы (доля) | Класс ошибки |",
         "| --- | --- | --- |",
     ]
     notes = []
@@ -1663,9 +1680,18 @@ def node_table(s, old, dt):
         for source in sorted(current.keys() | prior.keys()):
             a, b = prior.get(source, {}), current.get(source, {})
 
+            def display(row, key):
+                value = str(row.get(key, "—"))
+                if key == "dial_fail" and "dial_fail" in row and "dial_ok" in row:
+                    total = row["dial_fail"] + row["dial_ok"]
+                    if total:
+                        percent = f"{100 * row['dial_fail'] / total:.2f}".replace(".", ",")
+                        return f"{value} ({percent} %)"
+                return value
+
             def cell(k):
-                value = str(b.get(k, "—"))
-                return f"{a.get(k, '—')} → {value}" if old else value
+                value = display(b, k)
+                return f"{display(a, k)} → {value}" if old else value
 
             lines.append(
                 f"| {tag} · {source} | {cell('dial_ok')} | {cell('dial_fail')} | {cell('error')} |"
@@ -1691,10 +1717,7 @@ def node_table(s, old, dt):
         lines
         + [""]
         + notes
-        + [
-            "",
-            "Прирост предполагает тот же узел без сброса. По нему нельзя определить причину или конкретный хост.",
-        ]
+        + (["", "Прирост предполагает тот же узел без сброса. По нему нельзя определить причину или конкретный хост."] if old else [])
     )
 
 

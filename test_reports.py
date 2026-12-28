@@ -20,6 +20,25 @@ def response(content, reason="stop", **kw):
 
 
 class ReportTests(unittest.TestCase):
+    def test_fd_mismatch_context(self):
+        snapshot = dict(core_fd_open=75, core_fd_limit=65535)
+        issues = r.audit(snapshot, "## 4. Ресурсы\nFD 74/65535", b"{}")
+        self.assertEqual(len(issues), 1)
+        for token in ("§ 4", "74", "75 из 65535", "0,11 %", "+1"):
+            self.assertIn(token, issues[0])
+        self.assertFalse(r.audit(snapshot, "FD 75/65535", b"{}"))
+        self.assertIn("-1", r.audit(snapshot, "FD 76/65535", b"{}")[0])
+
+    def test_per_source_failure_shares(self):
+        def sample(ok, fail):
+            return dict(nodes=dict(selector=dict(telemetry=dict(dial_ok=ok, dial_fail=fail))))
+        row = sample(1570, 43)
+        single = "\n".join(r.node_table(row, {}, 0))
+        self.assertIn("43 (2,67 %)", single)
+        self.assertNotIn("Прирост предполагает", single)
+        self.assertNotIn("0,00 %", "\n".join(r.node_table(sample(0, 0), {}, 0)))
+        self.assertIn("1 (1,00 %) → 43 (2,67 %)", "\n".join(r.node_table(row, sample(99, 1), 60)))
+
     def test_active_history_count(self):
         def audit(text):
             return r.audit({"recent_flight_failures": 20}, text, b"{}")
