@@ -1,4 +1,4 @@
-"""Tachyon Ollama Bridge 0.7.0 • Windows"""
+"""Tachyon Ollama Bridge 0.8.0 • Windows"""
 
 import sys, time, os, queue, html, difflib, threading, traceback
 from pathlib import Path
@@ -273,6 +273,7 @@ class Panel(QMainWindow, UpdatePanel):
             row(
                 btn("Последний ответ", lambda: self.show_report(self.latest)),
                 None,
+                btn("Сверка MD", self.export_evidence),
                 btn("Копировать", self.copy_report),
                 btn("Сохранить TXT", lambda: self.export("txt")),
                 btn("Сохранить MD", lambda: self.export("md"), True),
@@ -923,14 +924,25 @@ class Panel(QMainWindow, UpdatePanel):
             QApplication.clipboard().setText(self.answer.source)
             self.footer.setText("Скопировано")
 
+    def export_evidence(self):
+        row = self.selected
+        if not row or not row.get("snapshot") or self.auditbtn.isHidden():
+            return self.warn("Откройте один отчёт со снимком текущего сеанса.")
+        # Export only the selected snapshot, even if a newer request finishes.
+        text = reports.evidence(row)
+        self.save_text(text, "md", "tachyon-audit-", "Сохранить сверку выбранного снимка")
+
     def export(self, ext):
         text = self.answer.source if ext == "md" else self.answer.toPlainText()
+        self.save_text(text, ext, "tachyon-", "Сохранить отчёт")
+
+    def save_text(self, text, ext, prefix, title):
         if not text:
             return self.warn("Пока нет текста для сохранения.")
         name, _ = QFileDialog.getSaveFileName(
             self,
-            "Сохранить отчёт",
-            time.strftime("tachyon-%Y%m%d-%H%M%S.") + ext,
+            title,
+            time.strftime(prefix + "%Y%m%d-%H%M%S.") + ext,
             f"{ext.upper()} (*.{ext})",
         )
         if name:

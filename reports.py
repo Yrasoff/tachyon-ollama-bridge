@@ -1180,6 +1180,19 @@ def audit(values, answer, raw):
         issues.append(
             "Доля отказов: число успешных соединений не является общим числом попыток."
         )
+    # A history count alone cannot establish the number of active errors.
+    count = values.get("recent_flight_failures", 0)
+    if count:
+        active = re.search(
+            rf"\b(?:счетчик\w* ошибок узлов|flight recorder|recent_flight_failures)\s*(?:показыва\w*|содерж\w*|[:=])\s*{count}\s+активн\w+\s+ошиб\w*",
+            text,
+        )
+        if active and not re.search(r"\b(?:неверно|не доказано|не подтверждено),? что\s*$", text[:active.start()]):
+            issues.append(
+                f"Flight Recorder{where(active.start())} — в отчёте «{count} активных ошибок». "
+                f"recent_flight_failures={count} показывает число записей. "
+                "Для оценки текущих отказов нужны время событий и интервал наблюдения."
+            )
     for title, ids, pattern in [
         (
             "Смена DNS",
@@ -1385,6 +1398,10 @@ def category(msg):
 def evidence(row, before=None, history=()):
     s = row.get("snapshot", {})
     out = ["## Сверка с Tachyon", verdict(row), ""]
+    if row.get("observed"):
+        out.append("Снимок · " + time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(row["observed"])) + "\n")
+    if row.get("context_mode") in CONTEXT_MODES:
+        out.append("Контекст · " + CONTEXT_MODES[row["context_mode"]] + "\n")
     status = response_status(row)
     if status:
         out.append("**Обработка ответа** · " + status + "\n")
@@ -1398,8 +1415,8 @@ def evidence(row, before=None, history=()):
         )
     if row.get("guard"):
         out.append("**Контроль дополнения** · " + row["guard"] + "\n")
-    for v in row.get("issues", []):
-        out.append("- **" + category(v) + "** · " + v)
+    for i, v in enumerate(row.get("issues", []), 1):
+        out.append(f"{i}. **{category(v)}** · {v}")
     out += [
         "",
         f"Доступно {sum(k in s for k in CHECKS)}/4 основных статусов. Проверка по правилам может пропускать ошибки.",
@@ -1608,6 +1625,20 @@ def node_table(s, old, dt):
         return lines + [
             "Нет счётчиков outbound в данных Tachyon. Значения из текста ИИ не проверены."
         ]
+    group = new.get("direct", {})
+    ok, fail = (counter(group, k) for k in ("dial_ok", "dial_fail"))
+    if ok is not None and fail is not None and any(
+        "dial_ok" in source and "dial_fail" in source for source in group.values()
+    ):
+        total = ok + fail
+        if total:
+            percent = f"{100 * fail / total:.2f}".replace(".", ",")
+            lines += [f"**direct** · отказы {fail} из {total} ({percent} %), успехи {ok}. "
+                      "Сумма по счётчикам снимка. Период накопления и адреса назначения по ним определить нельзя.", ""]
+        else:
+            lines += ["**direct** · 0/0, учтённых попыток нет. Доля отказов не определена.", ""]
+    elif group:
+        lines += ["**direct** · нет согласованной пары счётчиков. Доля отказов не рассчитана.", ""]
     reset = reset_reason(s, old)
     if reset:
         lines += [reset + " Темп не рассчитан.", ""]
@@ -1735,7 +1766,8 @@ def review_nodes(values, text, action_ids, where):
                 }
             if positive - excluded and "остальн" not in line:
                 yield "Заявление об отсутствии ошибок у всех узлов противоречит счётчикам отдельных узлов: " + ", ".join(
-                    sorted(positive - excluded)[:6]
+                    f"{tag} (dial_fail={counter(nodes[tag], 'dial_fail')})"
+                    for tag in sorted(positive - excluded)[:6]
                 ) + "."
             if not nodes or any(
                 counter(group, "dial_fail") is None

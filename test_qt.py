@@ -264,6 +264,17 @@ class QtTests(unittest.TestCase):
         z = dict(a, observed=now, time=now, snapshot=dict(dns_probe_ms=6), answer="b")
         w.rows = [a, z]
         w.show_report(z)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "audit.md"
+            z.update(context_mode="compact", issues=["Тест сверки"])
+            with patch.object(app.QFileDialog, "getSaveFileName", return_value=(str(target), "")):
+                w.export_evidence()
+            exported = target.read_text(encoding="utf-8")
+            self.assertIn("## Сверка с Tachyon", exported)
+            self.assertIn("Тест сверки", exported)
+            self.assertIn("Компактный", exported)
+            self.assertNotIn("-9", exported)
+            self.assertEqual(w.answer.source, "b")
         w.auditbtn.click()
         self.assertIn("-9", w.answer.source)
         w.auditbtn.click()
@@ -460,7 +471,7 @@ class QtTests(unittest.TestCase):
 
     def test_update_retry(self):
         w = self.w
-        info = dict(version="0.7.1", notes="Test", sha="b" * 64, pre=True)
+        info = dict(version="0.8.1", notes="Test", sha="b" * 64, pre=True)
         with patch.object(w, "tray") as tray:
             for _ in range(2):
                 w.update_result(("check", info, None))
@@ -476,10 +487,10 @@ class QtTests(unittest.TestCase):
         w = self.w
         w.go(7)
         w.update_result(
-            ("check", dict(version="0.7.1", notes="Test", sha="f" * 64, pre=True), None)
+            ("check", dict(version="0.8.1", notes="Test", sha="f" * 64, pre=True), None)
         )
         self.assertTrue(w.install_btn.isEnabled())
-        self.assertIn("0.7.1", w.available.text())
+        self.assertIn("0.8.1", w.available.text())
         w.channel.setCurrentIndex(0)
         self.assertFalse(w.install_btn.isEnabled())
         self.assertFalse(storage.load()["testing"])

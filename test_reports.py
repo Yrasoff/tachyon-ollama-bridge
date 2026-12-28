@@ -20,6 +20,24 @@ def response(content, reason="stop", **kw):
 
 
 class ReportTests(unittest.TestCase):
+    def test_active_history_count(self):
+        def audit(text):
+            return r.audit({"recent_flight_failures": 20}, text, b"{}")
+        self.assertIn("§ 2", audit("## 2. Проверка\nСчётчики ошибок узлов показывают 20 активных ошибок.")[0])
+        self.assertFalse(audit("Узлы: ошибок 20 в истории."))
+        self.assertFalse(audit("Счётчики ошибок узлов не показывают 20 активных ошибок."))
+        self.assertFalse(audit("Счётчики ошибок узлов показывают 2 активных ошибки."))
+
+    def test_direct_evidence(self):
+        pair = dict(dial_ok=17, dial_fail=2)
+        def show(**sources):
+            return "\n".join(r.node_table(dict(nodes=dict(direct=sources)), {}, 0))
+        self.assertIn("2 из 19 (10,53 %)", show(telemetry=pair, findings=pair))
+        self.assertIn("не определена", show(telemetry=dict(dial_ok=0, dial_fail=0)))
+        self.assertIn("не рассчитана", show(telemetry=pair, findings=dict(dial_fail=3)))
+        self.assertIn("не рассчитана", show(telemetry=dict(dial_ok=17), findings=dict(dial_fail=2)))
+        self.assertIn("direct (dial_fail=2)", r.audit(dict(nodes=dict(direct=dict(telemetry=pair))), "dial_ok/dial_fail нулевые для всех тегов", b"{}")[0])
+
     def test_response_envelopes(self):
         obj = dict(
             root_cause="Причина не установлена.",
